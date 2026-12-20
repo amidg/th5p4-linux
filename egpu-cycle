@@ -494,7 +494,7 @@ do_attach() {
         if ((egpu_present)); then
             say "attached: eGPU $bdf and internal GPU bound to nvidia"
         else
-            say "restored: internal GPU bound to nvidia; eGPU is absent (boot with TH5P4 attached to use it)"
+            say "restored: internal GPU bound to nvidia; eGPU is absent (replug TB4 when ready)"
         fi
         [[ -f /var/run/cdi/nvidia.yaml ]] && say "CDI spec refreshed: /var/run/cdi/nvidia.yaml"
         return 0
