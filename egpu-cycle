@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+# Safe software detach/attach cycle for the T1g Gen 8 + TH5P4 + RTX 5070 Ti eGPU.
+# Does NOT remove the Thunderbolt cable and does not touch the Thunderbolt link.
+# It stops known NVIDIA device holders, unloads the NVIDIA kernel modules, and
+# reloads/binds them again. Refuses instead of forcing if any holder remains.
+#
+# Usage: sudo egpu-cycle {status|detach|attach|cycle}
+
+set -Eeuo pipefail
+
+STATE_FILE="/run/egpu-cycle.state"
+PERSIST_SERVICE="nvidia-persistenced.service"
+POWERD_SERVICE="nvidia-powerd.service"
+ARLDIP_SERVICE="arldip-capture.service"
+USER_GRD_SERVICE="gnome-remote-desktop.service"
+CDI_REFRESH_SERVICE="nvidia-cdi-refresh.service"
+EGPU_VENDOR="0x10de"
+EGPU_DEVICE="0x2c05"       # GB203 [GeForce RTX 5070 Ti]
+INTERNAL_VENDOR="0x10de"
+INTERNAL_DEVICE="0x2d18"   # GB206M [GeForce RTX 5070 Max-Q / Mobile]
+NVIDIA_MODULES=(nvidia_uvm nvidia_drm nvidia_modeset nvidia)
+
+TARGET_USER=""
+TARGET_UID=""
+PERSIST_WAS_ACTIVE=0
+POWERD_WAS_ACTIVE=0
+ARLDIP_WAS_ACTIVE=0
+GRD_WAS_ACTIVE=0
+STOPPED_SERVICES=0
+
+say() { printf '[egpu-cycle] %s\n' "$*"; }
+warn() { printf '[egpu-cycle] WARNING: %s\n' "$*" >&2; }
+die() { printf '[egpu-cycle] ERROR: %s\n' "$*" >&2; exit 1; }
+
+require_root() {
+    [[ ${EUID} -eq 0 ]] || die "run as root: sudo $0 $1"
+}
+
+find_egpu_bdf() {
+    local d v dev
+    for d in /sys/bus/pci/devices/*; do
+        [[ -r "$d/vendor" && -r "$d/device" ]] || continue
+        v=$(cat "$d/vendor" 2>/dev/null) || continue
+        dev=$(cat "$d/device" 2>/dev/null) || continue
+        if [[ "$v" == "$EGPU_VENDOR" && "$dev" == "$EGPU_DEVICE" ]]; then
+            basename "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_internal_bdf() {
+    local d v dev
+    for d in /sys/bus/pci/devices/*; do
+        [[ -r "$d/vendor" && -r "$d/device" ]] || continue
+        v=$(cat "$d/vendor" 2>/dev/null) || continue
+        dev=$(cat "$d/device" 2>/dev/null) || continue
+        if [[ "$v" == "$INTERNAL_VENDOR" && "$dev" == "$INTERNAL_DEVICE" ]]; then
+            basename "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+module_loaded() {
+    local m=$1
+    awk '{print $1}' /proc/modules | grep -qx "$m"
+}
+
+find_target_user() {
+    local u="${SUDO_USER:-}"
+    if [[ -n "$u" && "$u" != "root" ]]; then
+        printf '%s\n' "$u"
+        return 0
+    fi
+    u=$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3 != "root" && $3 != "" {print $3; exit}')
+    [[ -n "$u" ]] && printf '%s\n' "$u"
+}
+
+user_exec() {
+    local user=$1; shift
+    local uid
+    [[ -n "$user" ]] || return 1
+    uid=$(id -u "$user" 2>/dev/null) || return 1
+    [[ -S "/run/user/$uid/bus" ]] || return 1
+    if [[ ${EUID} -eq 0 && "$user" != "$(id -un)" ]]; then
+        runuser -u "$user" -- env \
+            XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            "$@"
+    else
+        env XDG_RUNTIME_DIR="/run/user/$uid" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+            "$@"
+    fi
+}
+
+user_systemctl() {
+    local user=$1; shift
+    user_exec "$user" systemctl --user --no-pager "$@"
+}
+
+find_drm_nodes() {
+    local bdf=$1 c base real render_link
+    for c in /sys/class/drm/card[0-9]*; do
+        [[ -d "$c/device" ]] || continue
+        base=$(basename "$c")
+        [[ "$base" =~ ^card[0-9]+$ ]] || continue
+        real=$(readlink -f "$c/device" 2>/dev/null) || continue
+        if [[ "$real" == *"/$bdf" ]]; then
+            printf '/dev/dri/%s\n' "$base"
+        fi
+    done
+    render_link="/dev/dri/by-path/pci-${bdf}-render"
+    if [[ -e "$render_link" ]]; then
+        real=$(readlink -f "$render_link" 2>/dev/null) && printf '%s\n' "$real"
+    fi
+}
+
+collect_nodes() {
+    local bdf=$1 n
+    local -a nodes=()
+    for n in /dev/nvidia*; do
+        [[ -e "$n" ]] && nodes+=("$n")
+    done
+    for n in /dev/nvidia-caps/*; do
+        [[ -e "$n" ]] && nodes+=("$n")
+    done
+    while IFS= read -r n; do
+        [[ -e "$n" ]] && nodes+=("$n")
+    done < <(find_drm_nodes "$bdf")
+    ((${#nodes[@]} == 0)) || printf '%s\n' "${nodes[@]}"
+}
+
+list_holders() {
+    local -A seen=()
+    local p pid fd target node
+    local -a nodes=("$@")
+    ((${#nodes[@]} > 0)) || return 0
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        [[ -d "$p/fd" ]] || continue
+        for fd in "$p"/fd/*; do
+            target=$(readlink "$fd" 2>/dev/null) || continue
+            for node in "${nodes[@]}"; do
+                [[ "$target" == "$node" ]] || continue
+                if [[ -z "${seen[$pid:$target]:-}" ]]; then
+                    seen[$pid:$target]=1
+                    printf 'pid=%s comm=%s fd=%s\n' "$pid" \
+                        "$(cat "$p/comm" 2>/dev/null || echo '?')" "$target"
+                fi
+            done
+        done
+    done
+}
+
+stop_services() {
+    STOPPED_SERVICES=1
+    if systemctl is-active --quiet "$PERSIST_SERVICE"; then
+        PERSIST_WAS_ACTIVE=1
+        say "stopping $PERSIST_SERVICE"
+        systemctl stop "$PERSIST_SERVICE"
+    fi
+    if systemctl is-active --quiet "$POWERD_SERVICE"; then
+        POWERD_WAS_ACTIVE=1
+        say "stopping $POWERD_SERVICE"
+        systemctl stop "$POWERD_SERVICE"
+    fi
+    if systemctl is-active --quiet "$ARLDIP_SERVICE"; then
+        ARLDIP_WAS_ACTIVE=1
+        say "stopping $ARLDIP_SERVICE (arldip-watch samples nvidia-smi every 5s)"
+        systemctl stop "$ARLDIP_SERVICE"
+    fi
+    if [[ -n "$TARGET_USER" ]] && user_systemctl "$TARGET_USER" is-active --quiet "$USER_GRD_SERVICE"; then
+        GRD_WAS_ACTIVE=1
+        say "stopping $TARGET_USER user service $USER_GRD_SERVICE"
+        user_systemctl "$TARGET_USER" stop "$USER_GRD_SERVICE" || warn "could not stop $USER_GRD_SERVICE"
+    fi
+}
+
+restore_services() {
+    ((STOPPED_SERVICES)) || return 0
+    if [[ "$PERSIST_WAS_ACTIVE" == 1 ]]; then
+        say "restarting $PERSIST_SERVICE"
+        systemctl start "$PERSIST_SERVICE" || warn "could not restart $PERSIST_SERVICE"
+    fi
+    if [[ "$POWERD_WAS_ACTIVE" == 1 ]]; then
+        say "restarting $POWERD_SERVICE"
+        systemctl start "$POWERD_SERVICE" || warn "could not restart $POWERD_SERVICE"
+    fi
+    if [[ "$ARLDIP_WAS_ACTIVE" == 1 ]]; then
+        say "restarting $ARLDIP_SERVICE"
+        systemctl start "$ARLDIP_SERVICE" || warn "could not restart $ARLDIP_SERVICE"
+    fi
+    if [[ "$GRD_WAS_ACTIVE" == 1 && -n "$TARGET_USER" ]]; then
+        say "restarting $TARGET_USER user service $USER_GRD_SERVICE"
+        user_systemctl "$TARGET_USER" start "$USER_GRD_SERVICE" || warn "could not restart $USER_GRD_SERVICE"
+    fi
+    STOPPED_SERVICES=0
+}
+
+load_state() {
+    [[ -r "$STATE_FILE" ]] || return 1
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    return 0
+}
+
+do_status() {
+    local bdf="" driver="none" state="attached"
+    bdf=$(find_egpu_bdf || true)
+    if [[ -f "$STATE_FILE" ]]; then
+        state="detached"
+    fi
+    printf 'state: %s\n' "$state"
+    if [[ -n "$bdf" ]]; then
+        printf 'egpu: %s\n' "$bdf"
+        if [[ -e "/sys/bus/pci/devices/$bdf/driver" ]]; then
+            driver=$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")
+        fi
+        printf 'driver: %s\n' "$driver"
+        if [[ -f "$STATE_FILE" && "$driver" != "none" ]]; then
+            printf 'WARNING: detached state file exists but %s is bound to %s (modules reloaded)\n' "$bdf" "$driver"
+        fi
+    else
+        printf 'egpu: not present\n'
+    fi
+    printf 'nvidia modules loaded:'
+    local m any=0
+    for m in "${NVIDIA_MODULES[@]}"; do
+        if module_loaded "$m"; then printf ' %s' "$m"; any=1; fi
+    done
+    ((any)) || printf ' none'
+    printf '\n'
+    printf 'nvidia-persistenced: %s\n' "$(systemctl is-active "$PERSIST_SERVICE" 2>/dev/null || true)"
+    TARGET_USER=$(find_target_user || true)
+    if [[ -n "$TARGET_USER" ]]; then
+        printf 'user: %s\n' "$TARGET_USER"
+        printf '%s: %s\n' "$USER_GRD_SERVICE" \
+            "$(user_systemctl "$TARGET_USER" is-active "$USER_GRD_SERVICE" 2>/dev/null || true)"
+    fi
+    if [[ -n "$bdf" ]]; then
+        local -a nodes=()
+        mapfile -t nodes < <(collect_nodes "$bdf")
+        if ((${#nodes[@]} > 0)); then
+            local holders
+            holders=$(list_holders "${nodes[@]}")
+            if [[ -n "$holders" ]]; then
+                printf 'device holders:\n%s\n' "$holders"
+            else
+                printf 'device holders: none\n'
+            fi
+        fi
+    fi
+    if [[ -n "$bdf" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+        printf 'nvidia-smi -L:\n'
+        nvidia-smi -L 2>&1 | sed 's/^/  /'
+    fi
+}
+
+do_detach() {
+    local bdf holders m nodes_wait=10
+    require_root detach
+    if [[ -f "$STATE_FILE" ]]; then
+        die "already detached (state file $STATE_FILE exists); run 'attach' first"
+    fi
+    bdf=$(find_egpu_bdf) || die "eGPU $EGPU_VENDOR:$EGPU_DEVICE not present in PCI sysfs"
+    [[ -e "/sys/bus/pci/devices/$bdf/driver" ]] || die "eGPU $bdf is present but has no driver bound"
+    local drv
+    drv=$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")
+    [[ "$drv" == "nvidia" ]] || die "eGPU $bdf is bound to $drv, not nvidia; refusing"
+    module_loaded nvidia || die "nvidia core module is not loaded; refusing"
+
+    TARGET_USER=$(find_target_user || true)
+    TARGET_UID=""
+    if [[ -n "$TARGET_USER" ]]; then
+        TARGET_UID=$(id -u "$TARGET_USER")
+    fi
+
+    local -a nodes=()
+    mapfile -t nodes < <(collect_nodes "$bdf")
+    if ((${#nodes[@]} == 0)); then
+        die "no NVIDIA/DRM device nodes found for $bdf"
+    fi
+
+    say "eGPU $bdf bound to nvidia; current holders:"
+    holders=$(list_holders "${nodes[@]}")
+    if [[ -n "$holders" ]]; then printf '%s\n' "$holders"; else say "  none"; fi
+
+    stop_services
+
+    local i
+    for ((i = 1; i <= nodes_wait; i++)); do
+        holders=$(list_holders "${nodes[@]}")
+        [[ -z "$holders" ]] && break
+        sleep 1
+    done
+    if [[ -n "$holders" ]]; then
+        restore_services
+        die "devices still held; stop the listed processes/containers and retry:
+$holders"
+    fi
+
+    for m in "${NVIDIA_MODULES[@]}"; do
+        if module_loaded "$m"; then
+            say "unloading $m"
+            if ! modprobe -r "$m"; then
+                # Try to restore what was already unloaded, then restore services.
+                modprobe nvidia_drm 2>/dev/null || true
+                modprobe nvidia_uvm 2>/dev/null || true
+                restore_services
+                die "could not unload $m (module is in use); no force attempted"
+            fi
+        fi
+    done
+
+    if lsmod | grep -qE '^nvidia'; then
+        modprobe nvidia_drm 2>/dev/null || true
+        modprobe nvidia_uvm 2>/dev/null || true
+        restore_services
+        die "NVIDIA module still loaded after unload attempt"
+    fi
+
+    # Catch a monitor/app opening /dev/nvidiactl immediately after unload: that
+    # autoloads the nvidia modules again before the user can unplug. Poll for
+    # several seconds because module init can take 5-8 s while `lsmod` may not
+    # show the module yet. If an nvidia-smi appears, print its process tree.
+    for ((i = 1; i <= 40; i++)); do
+        pids=$(pgrep -x nvidia-smi 2>/dev/null || true)
+        if [[ -n "$pids" ]]; then
+            {
+                printf '[egpu-cycle] detected nvidia-smi after unload; process tree:\n'
+                ps -o pid,ppid,user,stat,args -p "$pids" || true
+                for p in $pids; do
+                    pp=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+                    if [[ -n "$pp" ]]; then
+                        ps -o pid,ppid,user,stat,args -p "$pp" || true
+                    fi
+                done
+            } >&2
+            restore_services
+            die "nvidia-smi launched after unload and is autoloading the modules; stop that monitor and retry"
+        fi
+        if lsmod | grep -qE '^nvidia'; then
+            restore_services
+            die "NVIDIA modules reloaded right after unload; disable GPU monitors (Vitals GPU monitoring etc.) and retry"
+        fi
+        sleep 0.2
+    done
+
+    umask 077
+    {
+        printf 'TARGET_USER=%q\n' "$TARGET_USER"
+        printf 'PERSIST_WAS_ACTIVE=%q\n' "$PERSIST_WAS_ACTIVE"
+        printf 'POWERD_WAS_ACTIVE=%q\n' "$POWERD_WAS_ACTIVE"
+        printf 'ARLDIP_WAS_ACTIVE=%q\n' "$ARLDIP_WAS_ACTIVE"
+        printf 'GRD_WAS_ACTIVE=%q\n' "$GRD_WAS_ACTIVE"
+        printf 'DETACHED_BDF=%q\n' "$bdf"
+        printf 'DETACHED_AT=%q\n' "$(date -Is)"
+    } > "$STATE_FILE"
+
+    say "detached: NVIDIA modules unloaded; eGPU $bdf remains connected on PCI with no driver"
+    say "Do NOT run nvidia-smi/nvtop while detached: opening /dev/nvidiactl autoloads the NVIDIA modules again."
+    say "state file: $STATE_FILE"
+    say "same-cable reattach: 'sudo $0 attach'"
+    say "to unplug: unplug now, then run 'sudo $0 attach' to restore the internal RTX 5070"
+}
+
+do_attach() {
+    local bdf="" ibdf="" target="" i USTATES egpu_present=0
+    require_root attach
+
+    if ! load_state; then
+        if bdf=$(find_egpu_bdf); then
+            if [[ -e "/sys/bus/pci/devices/$bdf/driver" ]] && \
+               [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")" == "nvidia" ]]; then
+                say "already attached: eGPU $bdf bound to nvidia"
+                if ! module_loaded nvidia_drm; then
+                    say "loading missing nvidia_drm"
+                    modprobe nvidia_drm || warn "modprobe nvidia_drm failed"
+                fi
+                if ! module_loaded nvidia_uvm; then
+                    say "loading missing nvidia_uvm"
+                    modprobe nvidia_uvm || warn "modprobe nvidia_uvm failed"
+                fi
+                if systemctl list-unit-files "$CDI_REFRESH_SERVICE" >/dev/null 2>&1; then
+                    systemctl restart "$CDI_REFRESH_SERVICE" 2>/dev/null || warn "could not refresh CDI spec"
+                fi
+                return 0
+            fi
+        fi
+        die "no detach state file ($STATE_FILE); run 'detach' first"
+    fi
+
+    if bdf=$(find_egpu_bdf); then
+        egpu_present=1
+        target="$bdf"
+        say "eGPU present after detach: $bdf; reloading NVIDIA for both GPUs"
+    else
+        ibdf=$(find_internal_bdf || true)
+        target="$ibdf"
+        say "eGPU absent after detach; restoring internal RTX 5070 only"
+        warn "if replugging TB4, wait for lspci to show the eGPU, then run attach again"
+    fi
+
+    say "loading nvidia_drm"
+    modprobe nvidia_drm || { restore_services; die "modprobe nvidia_drm failed"; }
+    if ! module_loaded nvidia_uvm; then
+        say "loading nvidia_uvm"
+        modprobe nvidia_uvm || warn "modprobe nvidia_uvm failed; CUDA may be unavailable"
+    fi
+
+    for ((i = 1; i <= 20; i++)); do
+        if [[ -n "$target" && -e "/sys/bus/pci/devices/$target/driver" ]] && \
+           [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/$target/driver")")" == "nvidia" ]]; then
+            break
+        fi
+        # If the driver is loaded but the device is unbound, try one explicit bind.
+        if ((i == 5)) && [[ -n "$target" && -d /sys/bus/pci/drivers/nvidia ]]; then
+            echo "$target" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null || true
+        fi
+        sleep 1
+    done
+
+    local ok=0
+    if [[ -n "$target" && -e "/sys/bus/pci/devices/$target/driver" ]] && \
+       [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/$target/driver")")" == "nvidia" ]]; then
+        ok=1
+    fi
+
+    restore_services
+    if systemctl list-unit-files "$CDI_REFRESH_SERVICE" >/dev/null 2>&1; then
+        systemctl restart "$CDI_REFRESH_SERVICE" 2>/dev/null || warn "could not refresh CDI spec"
+    fi
+
+    if ((ok)); then
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            local smi
+            smi=$(nvidia-smi -L 2>/dev/null || true)
+            if ((egpu_present)); then
+                if ! grep -q 'RTX 5070 Ti' <<<"$smi"; then
+                    warn "driver bound but nvidia-smi -L does not list RTX 5070 Ti"
+                fi
+            else
+                if ! grep -q 'RTX 5070 Laptop GPU' <<<"$smi"; then
+                    warn "internal driver bound but nvidia-smi -L does not list RTX 5070 Laptop GPU"
+                fi
+            fi
+        fi
+        rm -f "$STATE_FILE"
+        if ((egpu_present)); then
+            say "attached: eGPU $bdf and internal GPU bound to nvidia"
+        else
+            say "restored: internal GPU bound to nvidia; eGPU is absent (boot with TH5P4 attached to use it)"
+        fi
+        [[ -f /var/run/cdi/nvidia.yaml ]] && say "CDI spec refreshed: /var/run/cdi/nvidia.yaml"
+        return 0
+    fi
+
+    if ((egpu_present)); then
+        die "eGPU $bdf is present but not bound to nvidia after module load; state file kept for retry"
+    fi
+    die "internal GPU is not bound to nvidia after module load; state file kept for retry"
+}
+
+cmd=${1:-status}
+case "$cmd" in
+    status) do_status ;;
+    detach) do_detach ;;
+    attach|restore|rebind) do_attach ;;
+    cycle)
+        require_root cycle
+        do_detach
+        sleep 2
+        do_attach
+        ;;
+    -h|--help|help)
+        cat <<EOF
+Usage: sudo $0 {status|detach|attach|restore|cycle}
+
+  status   show eGPU socket, NVIDIA modules, services, holders, nvidia-smi
+  detach   stop nvidia-persistenced, nvidia-powerd, arldip-capture, and user
+           gnome-remote-desktop, verify no process holds NVIDIA/DRM nodes, then
+           unload nvidia modules. Disable any other GPU monitor manually before
+           detach. Cable stays attached; Thunderbolt is untouched. The internal
+           RTX 5070 is temporarily unavailable too.
+  attach   reload nvidia_drm/nvidia_uvm and bind the GPU, restore services and
+           refresh the NVIDIA CDI spec. If the eGPU is still connected, both
+           GPUs return. If the eGPU was physically unplugged after detach,
+           this restores the internal RTX 5070 only (same-cable alias: restore).
+  cycle    detach then attach with the cable left connected (no unplug).
+EOF
+        ;;
+    *) die "unknown command '$cmd' (use status|detach|attach|restore|cycle)" ;;
+esac
