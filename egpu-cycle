@@ -4,7 +4,7 @@
 # It stops known NVIDIA device holders, unloads the NVIDIA kernel modules, and
 # reloads/binds them again. Refuses instead of forcing if any holder remains.
 #
-# Usage: sudo egpu-cycle {status|detach|attach|cycle}
+# Usage: sudo egpu-cycle {status|detach [--no-wait]|attach|cycle}
 
 set -Eeuo pipefail
 
@@ -262,7 +262,7 @@ do_status() {
 }
 
 do_detach() {
-    local bdf holders m nodes_wait=10
+    local bdf holders m nodes_wait=10 wait_unplug="${1:-1}"
     require_root detach
     if [[ -f "$STATE_FILE" ]]; then
         die "already detached (state file $STATE_FILE exists); run 'attach' first"
@@ -366,7 +366,19 @@ $holders"
     say "Do NOT run nvidia-smi/nvtop while detached: opening /dev/nvidiactl autoloads the NVIDIA modules again."
     say "state file: $STATE_FILE"
     say "same-cable reattach: 'sudo $0 attach'"
-    say "to unplug: unplug now, then run 'sudo $0 attach' to restore the internal RTX 5070"
+    if [[ "$wait_unplug" == 1 ]]; then
+        say "waiting for eGPU $bdf to be physically unplugged; unplug TB4 now"
+        say "Ctrl+C cancels the wait (modules stay unloaded; run 'sudo $0 attach' manually)"
+        trap "say 'wait cancelled; still detached. Run: sudo $0 attach'; exit 130" INT TERM
+        while [[ -d "/sys/bus/pci/devices/$bdf" ]]; do
+            sleep 0.25
+        done
+        trap - INT TERM
+        say "eGPU $bdf removed; restoring internal RTX 5070 automatically"
+        do_attach
+    else
+        say "to unplug: unplug now, then run 'sudo $0 attach' to restore the internal RTX 5070"
+    fi
 }
 
 do_attach() {
@@ -391,6 +403,34 @@ do_attach() {
                 fi
                 return 0
             fi
+            # eGPU present but unbound and no detach state (e.g. hot-replugged after
+            # automatic internal-only restore): try loading modules and binding it.
+            say "eGPU $bdf present but unbound; loading NVIDIA and binding"
+            say "loading nvidia_drm"
+            modprobe nvidia_drm || die "modprobe nvidia_drm failed"
+            if ! module_loaded nvidia_uvm; then
+                say "loading nvidia_uvm"
+                modprobe nvidia_uvm || warn "modprobe nvidia_uvm failed"
+            fi
+            if [[ -d /sys/bus/pci/drivers/nvidia ]]; then
+                echo "$bdf" > /sys/bus/pci/drivers/nvidia/bind 2>/dev/null || true
+            fi
+            for ((i = 1; i <= 20; i++)); do
+                if [[ -e "/sys/bus/pci/devices/$bdf/driver" ]] && \
+                   [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")" == "nvidia" ]]; then
+                    break
+                fi
+                sleep 1
+            done
+            if [[ -e "/sys/bus/pci/devices/$bdf/driver" ]] && \
+               [[ "$(basename "$(readlink -f "/sys/bus/pci/devices/$bdf/driver")")" == "nvidia" ]]; then
+                if systemctl list-unit-files "$CDI_REFRESH_SERVICE" >/dev/null 2>&1; then
+                    systemctl restart "$CDI_REFRESH_SERVICE" 2>/dev/null || warn "could not refresh CDI spec"
+                fi
+                say "attached: eGPU $bdf bound to nvidia"
+                return 0
+            fi
+            die "eGPU $bdf is present but not bound to nvidia; state file absent"
         fi
         die "no detach state file ($STATE_FILE); run 'detach' first"
     fi
@@ -469,17 +509,23 @@ do_attach() {
 cmd=${1:-status}
 case "$cmd" in
     status) do_status ;;
-    detach) do_detach ;;
+    detach)
+        if [[ "${2:-}" == "--no-wait" ]]; then
+            do_detach 0
+        else
+            do_detach 1
+        fi
+        ;;
     attach|restore|rebind) do_attach ;;
     cycle)
         require_root cycle
-        do_detach
+        do_detach 0
         sleep 2
         do_attach
         ;;
     -h|--help|help)
         cat <<EOF
-Usage: sudo $0 {status|detach|attach|restore|cycle}
+Usage: sudo $0 {status|detach [--no-wait]|attach|restore|cycle}
 
   status   show eGPU socket, NVIDIA modules, services, holders, nvidia-smi
   detach   stop nvidia-persistenced, nvidia-powerd, arldip-capture, and user
@@ -487,6 +533,11 @@ Usage: sudo $0 {status|detach|attach|restore|cycle}
            unload nvidia modules. Disable any other GPU monitor manually before
            detach. Cable stays attached; Thunderbolt is untouched. The internal
            RTX 5070 is temporarily unavailable too.
+           After unloading, detach waits for the eGPU to be physically unplugged
+           and then automatically restores the internal RTX 5070 (loads modules,
+           binds it, restores services and refreshes CDI). Ctrl+C cancels the
+           wait and leaves the detached state for manual 'attach'.
+           Use 'detach --no-wait' to return immediately after unloading.
   attach   reload nvidia_drm/nvidia_uvm and bind the GPU, restore services and
            refresh the NVIDIA CDI spec. If the eGPU is still connected, both
            GPUs return. If the eGPU was physically unplugged after detach,
