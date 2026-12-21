@@ -148,6 +148,36 @@ bind_if_possible() {
     fi
 }
 
+probe_slot3_devices() {
+    local d bdf real
+    [[ -e /sys/bus/pci/drivers_probe ]] || return 0
+    for d in /sys/bus/pci/devices/*; do
+        [[ -e "$d" && -r "$d/vendor" ]] || continue
+        bdf=$(basename "$d")
+        real=$(readlink -f "$d" 2>/dev/null) || continue
+        case "$bdf" in
+            "$SLOT3") ;;
+            *) [[ "$real" == *"/$SLOT3/"* ]] || continue ;;
+        esac
+        if [[ -e "$d/driver" ]]; then
+            continue
+        fi
+        say "requesting driver probe for $bdf"
+        echo "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+        sleep 0.2
+    done
+    sleep 1
+}
+
+wait_pciehp_slot3() {
+    local i
+    for ((i = 1; i <= 50; i++)); do
+        [[ -d /sys/bus/pci/slots/3 ]] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
 do_status() {
     local bdf="" autop
     printf 'tb5 controller: '
@@ -237,6 +267,17 @@ do_prepare() {
     remove_bdf "$SLOT1"
     remove_bdf "$USB_BRIDGE"
 
+    # Re-enable autoprobe BEFORE probing.  With drivers_autoprobe=0 the rescan
+    # adds 05:03.0 and the dock bridges unbound; if pcieport is never bound to
+    # 05:03.0, pciehp never registers /sys/bus/pci/slots/3, and physical unplug
+    # produces no Link Down event.  Probe the Slot3 bridge/ancestors/GPU while
+    # preserving the prepared window layout.
+    restore_autoprobe "$saved_autoprobe"
+    probe_slot3_devices
+    if ! wait_pciehp_slot3; then
+        die "pciehp Slot3 did not register after repack (pcieport not bound to 05:03.0?)"
+    fi
+
     bdf=$(find_egpu || true)
     if [[ -z "$bdf" ]]; then
         die "eGPU did not re-enumerate after TB5 parent rescan"
@@ -250,9 +291,8 @@ do_prepare() {
     if [[ "$(driver_of "$bdf")" != "nvidia" ]]; then
         warn "Slot3 window is correct but eGPU $bdf is not bound to nvidia yet (driver probe deferred)"
     else
-        say "prepared: eGPU $bdf bound to nvidia; Slot3 window $(window_slot3)"
+        say "prepared: eGPU $bdf bound to nvidia; Slot3 window $(window_slot3); pciehp Slot3 registered"
     fi
-    restore_autoprobe "$saved_autoprobe"
     trap - EXIT
     refresh_cdi
 }
@@ -279,6 +319,8 @@ do_restore() {
 
     restore_autoprobe 1
     rescan_tb5_parent
+    probe_slot3_devices
+    wait_pciehp_slot3 || warn "pciehp Slot3 did not register after restore"
 
     if [[ ! -e "/sys/bus/pci/devices/$SLOT1" || ! -e "/sys/bus/pci/devices/$USB_BRIDGE" || ! -e "/sys/bus/pci/devices/$SLOT3" ]]; then
         die "rescan did not restore all TB5 bridges (slot1=$([[ -e /sys/bus/pci/devices/$SLOT1 ]] && echo yes || echo no) usb=$([[ -e /sys/bus/pci/devices/$USB_BRIDGE ]] && echo yes || echo no) slot3=$([[ -e /sys/bus/pci/devices/$SLOT3 ]] && echo yes || echo no))"
