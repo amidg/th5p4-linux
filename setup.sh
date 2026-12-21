@@ -107,4 +107,17 @@ if command -v udevadm >/dev/null 2>&1; then
     echo "udev rules reloaded"
 fi
 
-echo "done. Existing devices are not retriggered; plug TH5P4 into bottom-left to exercise the rule."
+# The udev rule applies at device add/boot.  For devices already present now,
+# apply the same runtime-PM setting immediately (avoids requiring a second
+# reboot after installing/updating the rule).
+for d in 0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0; do
+    ctl="/sys/bus/pci/devices/$d/power/control"
+    if [[ -w "$ctl" ]]; then
+        if [[ "$(cat "$ctl" 2>/dev/null || true)" != "on" ]]; then
+            echo on > "$ctl" 2>/dev/null || true
+        fi
+        echo "runtime PM disabled: $d ($(cat "$ctl" 2>/dev/null || echo '?'))"
+    fi
+done
+
+echo "done. Existing Slot3 devices are not retriggered; plug TH5P4 into bottom-left to exercise the rule."
