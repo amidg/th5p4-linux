@@ -1,0 +1,9 @@
+# udev events for PCIe devices behind the left-bottom TB5 Slot 3 (05:03.0).
+# USB-only devices do not create PCI children under 05:03.0.
+# The rule only asks systemd to run the oneshot services; all logic lives in
+# egpu-tb5-mode.
+ACTION=="add", SUBSYSTEM=="pci", DEVPATH=="*/0000:05:03.0/*", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="egpu-tb5-mode-prepare.service"
+
+ACTION=="remove", SUBSYSTEM=="pci", DEVPATH=="*/0000:05:03.0/*", \
+  TAG+="systemd", ENV{SYSTEMD_WANTS}+="egpu-tb5-mode-restore.service"

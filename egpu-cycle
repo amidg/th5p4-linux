@@ -9,6 +9,8 @@
 set -Eeuo pipefail
 
 STATE_FILE="/run/egpu-cycle.state"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+TB5_MODE="$SCRIPT_DIR/egpu-tb5-mode"
 PERSIST_SERVICE="nvidia-persistenced.service"
 POWERD_SERVICE="nvidia-powerd.service"
 ARLDIP_SERVICE="arldip-capture.service"
@@ -34,6 +36,19 @@ die() { printf '[egpu-cycle] ERROR: %s\n' "$*" >&2; exit 1; }
 
 require_root() {
     [[ ${EUID} -eq 0 ]] || die "run as root: sudo $0 $1"
+}
+
+tb5_mode_available() {
+    [[ -x "$TB5_MODE" && -e /sys/bus/pci/devices/0000:04:00.0 && -e /sys/bus/pci/devices/0000:05:03.0 ]]
+}
+
+run_tb5_mode() {
+    local action=$1
+    tb5_mode_available || return 0
+    say "egpu-tb5-mode $action"
+    if ! "$TB5_MODE" "$action"; then
+        warn "egpu-tb5-mode $action failed; continuing with egpu-cycle"
+    fi
 }
 
 find_egpu_bdf() {
@@ -374,6 +389,7 @@ $holders"
             sleep 0.25
         done
         trap - INT TERM
+        run_tb5_mode restore
         say "eGPU $bdf removed; restoring internal RTX 5070 automatically"
         do_attach
     else
@@ -404,7 +420,9 @@ do_attach() {
                 return 0
             fi
             # eGPU present but unbound and no detach state (e.g. hot-replugged after
-            # automatic internal-only restore): try loading modules and binding it.
+            # automatic internal-only restore): prepare TB5 layout if needed, then
+            # load modules and bind it.
+            run_tb5_mode prepare
             say "eGPU $bdf present but unbound; loading NVIDIA and binding"
             say "loading nvidia_drm"
             modprobe nvidia_drm || die "modprobe nvidia_drm failed"
@@ -438,10 +456,12 @@ do_attach() {
     if bdf=$(find_egpu_bdf); then
         egpu_present=1
         target="$bdf"
+        run_tb5_mode prepare
         say "eGPU present after detach: $bdf; reloading NVIDIA for both GPUs"
     else
         ibdf=$(find_internal_bdf || true)
         target="$ibdf"
+        run_tb5_mode restore
         say "eGPU absent after detach; restoring internal RTX 5070 only"
         warn "if replugging TB4, wait for lspci to show the eGPU, then run attach again"
     fi

@@ -1,0 +1,9 @@
+[Unit]
+Description=Prepare TB5 bottom-left Slot3 layout for eGPU
+After=systemd-udevd.service
+ConditionPathExists=/sys/bus/pci/devices/0000:05:03.0
+
+[Service]
+Type=oneshot
+ExecStart=@TB5_MODE@ prepare
+TimeoutStartSec=120

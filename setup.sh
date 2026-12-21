@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Install the version-tracked udev rule and systemd oneshot units from this
+# repository into system locations, substituting the repository path into the
+# service ExecStart lines.
+#
+# Usage: sudo ./setup.sh [--dry-run]
+
+set -Eeuo pipefail
+
+REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RULE_SRC="$REPO_DIR/99-egpu-tb5-slot3.rules"
+PREPARE_SRC="$REPO_DIR/egpu-tb5-mode-prepare.service"
+RESTORE_SRC="$REPO_DIR/egpu-tb5-mode-restore.service"
+TB5_MODE="$REPO_DIR/egpu-tb5-mode"
+RULE_DST="/etc/udev/rules.d/99-egpu-tb5-slot3.rules"
+UNIT_DIR="/etc/systemd/system"
+PREPARE_DST="$UNIT_DIR/egpu-tb5-mode-prepare.service"
+RESTORE_DST="$UNIT_DIR/egpu-tb5-mode-restore.service"
+
+DRY_RUN=0
+case "${1:-}" in
+    --dry-run) DRY_RUN=1 ;;
+    "") ;;
+    -h|--help)
+        cat <<EOF
+Usage: sudo $0 [--dry-run]
+
+Installs:
+  $RULE_DST
+  $PREPARE_DST
+  $RESTORE_DST
+
+The service ExecStart paths are substituted with:
+  $TB5_MODE
+EOF
+        exit 0
+        ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+esac
+
+if [[ ${EUID} -ne 0 && $DRY_RUN -eq 0 ]]; then
+    echo "run as root: sudo $0" >&2
+    exit 1
+fi
+
+for f in "$RULE_SRC" "$PREPARE_SRC" "$RESTORE_SRC" "$TB5_MODE"; do
+    [[ -r "$f" ]] || { echo "missing required file: $f" >&2; exit 1; }
+done
+
+render_unit() {
+    local src=$1 content
+    content=$(<"$src")
+    content=${content//@TB5_MODE@/$TB5_MODE}
+    printf '%s\n' "$content"
+}
+
+install_file() {
+    local src=$1 dst=$2 content
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "DRY RUN: install $src -> $dst"
+        return 0
+    fi
+    install -D -m 0644 "$src" "$dst"
+    echo "installed: $dst"
+}
+
+install_unit() {
+    local src=$1 dst=$2 tmp content
+    content=$(render_unit "$src")
+    if [[ $DRY_RUN -eq 1 ]]; then
+        echo "DRY RUN: render $src -> $dst"
+        printf '%s\n' "$content" | sed 's/^/  /'
+        return 0
+    fi
+    tmp=$(mktemp)
+    printf '%s\n' "$content" > "$tmp"
+    install -D -m 0644 "$tmp" "$dst"
+    rm -f "$tmp"
+    echo "installed: $dst"
+}
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo "repo: $REPO_DIR"
+    echo "script: $TB5_MODE"
+fi
+
+install_file "$RULE_SRC" "$RULE_DST"
+install_unit "$PREPARE_SRC" "$PREPARE_DST"
+install_unit "$RESTORE_SRC" "$RESTORE_DST"
+
+if [[ $DRY_RUN -eq 1 ]]; then
+    echo "DRY RUN: would run: systemctl daemon-reload"
+    echo "DRY RUN: would run: udevadm control --reload-rules"
+    exit 0
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    echo "systemd units reloaded"
+fi
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules
+    echo "udev rules reloaded"
+fi
+
+echo "done. Existing devices are not retriggered; plug TH5P4 into bottom-left to exercise the rule."
