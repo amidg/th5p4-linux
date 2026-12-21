@@ -46,7 +46,7 @@ TB5 topology on this laptop:
 └─ 04:00.0  Intel JHL9580 Thunderbolt 5 host bridge
    ├─ 05:00.0 → 06:00.0  Thunderbolt NHI
    ├─ 05:01.0  TB5 Slot 1 (left-top)     63M baseline
-   ├─ 05:02.0  shared USB bridge (1M) → 3a:00.0 xhci_hcd
+   ├─ 05:02.0  shared USB bridge (1M) → 13:00.0 xhci_hcd
    └─ 05:03.0  TB5 Slot 3 (left-bottom)  63M baseline
 ```
 
@@ -69,7 +69,7 @@ sudo ./egpu-tb5-mode restore   # restore all TB5 ports after eGPU removal
 - refuses while any eGPU (10de:2c05) is present;
 - rescans `04:00.0` to re-add `05:01.0`, `05:02.0`, `05:03.0` and restore baseline windows:
   `05:01.0` 63M, `05:02.0` 1M, `05:03.0` 63M;
-- verifies `3a:00.0` is bound to `xhci_hcd` so left-side USB is restored.
+- verifies `13:00.0` is bound to `xhci_hcd` so left-side USB is restored.
 
 ## Working TB5 Path 1c workflow
 
@@ -99,7 +99,7 @@ Expected with `hpbussize=0x0c` and `hpmmiosize=2M`:
 - GPU BDF may change after bus renumbering (for example `16:00.0`; do not hardcode `3d:00.0`);
 - `nvidia-smi -L` lists both the internal RTX 5070 Laptop GPU and the RTX 5070 Ti.
 
-While the bottom-left eGPU is active, the left-top PCIe port (`05:01.0`) and the shared left-side USB xHCI (`3a:00.0`) are intentionally unavailable. The right-side native TB4 port (`00:07.0`) and internal USB remain unaffected. Use `sudo ./egpu-cycle detach` and unplug to restore the full topology: `egpu-cycle` calls `egpu-tb5-mode restore`, which brings `05:01.0`, `05:02.0`, and `3a:00.0` back.
+While the bottom-left eGPU is active, the left-top PCIe port (`05:01.0`) and the shared left-side USB xHCI (`13:00.0`) are intentionally unavailable. The right-side native TB4 port (`00:07.0`) and internal USB remain unaffected. Use `sudo ./egpu-cycle detach` and unplug to restore the full topology: `egpu-cycle` calls `egpu-tb5-mode restore`, which brings `05:01.0`, `05:02.0`, and `13:00.0` back.
 
 ## Planned dynamic automation
 
@@ -136,12 +136,12 @@ After installation, plugging a PCIe device into the left-bottom TB5 Slot 3 trigg
 
 Yes — after the physical unplug/restore completes.
 
-`egpu-cycle detach` unloads NVIDIA, waits for the bottom-left eGPU BDF to disappear, and calls `egpu-tb5-mode restore`. The restore rescans `0000:04:00.0`, re-adding `05:01.0`, `05:02.0`, and `05:03.0`; `3a:00.0` rebinds to `xhci_hcd`, restoring USB data on both left-side TB5 ports, and the baseline memory layout returns inside the 128M root-port window:
+`egpu-cycle detach` unloads NVIDIA, waits for the bottom-left eGPU BDF to disappear, and calls `egpu-tb5-mode restore`. The restore rescans `0000:04:00.0`, re-adding `05:01.0`, `05:02.0`, and `05:03.0`; `13:00.0` rebinds to `xhci_hcd`, restoring USB data on both left-side TB5 ports, and the baseline memory layout returns inside the 128M root-port window:
 
 ```text
 00:06.2  128M:
   05:03.0  80000000-83efffff [63M]
-  05:02.0  83f00000-83ffffff [1M]  -> xhci 3a:00.0
+  05:02.0  83f00000-83ffffff [1M]  -> xhci 13:00.0
   05:01.0  84000000-87efffff [63M]
 ```
 
@@ -152,7 +152,7 @@ Important caveats:
 
 ```bash
 sudo ./egpu-tb5-mode status
-lspci -nnk -s 3a:00.0
+lspci -nnk -s 13:00.0
 nvidia-smi -L
 ```
 

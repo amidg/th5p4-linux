@@ -26,7 +26,7 @@ TB5_PARENT="0000:04:00.0"
 SLOT1="0000:05:01.0"
 USB_BRIDGE="0000:05:02.0"
 SLOT3="0000:05:03.0"
-XHCI="0000:3a:00.0"
+XHCI="0000:13:00.0"       # under 05:02.0 with hpbussize=0x0c
 EGPU_VENDOR="0x10de"
 EGPU_DEVICE="0x2c05"
 LOCK_FILE="/run/egpu-tb5-mode.lock"
@@ -149,23 +149,24 @@ bind_if_possible() {
 }
 
 probe_slot3_devices() {
-    local d bdf real
+    local bdf
     [[ -e /sys/bus/pci/drivers_probe ]] || return 0
-    for d in /sys/bus/pci/devices/*; do
-        [[ -e "$d" && -r "$d/vendor" ]] || continue
-        bdf=$(basename "$d")
-        real=$(readlink -f "$d" 2>/dev/null) || continue
-        case "$bdf" in
-            "$SLOT3") ;;
-            *) [[ "$real" == *"/$SLOT3/"* ]] || continue ;;
-        esac
-        if [[ -e "$d/driver" ]]; then
-            continue
-        fi
+
+    # Bind only the Slot3 bridge itself (to register pciehp) and the eGPU.
+    # Probe_slot3_devices no longer walks the dock bridges 14/15.x; that
+    # coincided with dock USB hub resets + GPU Xid 79 during live repack.
+
+    if [[ -e "/sys/bus/pci/devices/$SLOT3" && ! -e "/sys/bus/pci/devices/$SLOT3/driver" ]]; then
+        say "requesting driver probe for $SLOT3"
+        echo "$SLOT3" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+        sleep 0.2
+    fi
+    bdf=$(find_egpu || true)
+    if [[ -n "$bdf" && -e "/sys/bus/pci/devices/$bdf" && ! -e "/sys/bus/pci/devices/$bdf/driver" ]]; then
         say "requesting driver probe for $bdf"
         echo "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
         sleep 0.2
-    done
+    fi
     sleep 1
 }
 
