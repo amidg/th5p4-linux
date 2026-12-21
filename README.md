@@ -121,7 +121,7 @@ egpu-tb5-mode-restore.service
 setup.sh
 ```
 
-The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-owned executable copy of `egpu-tb5-mode` into the system binary directory, substitutes that installed path into the units, and installs the rule and units into the system udev/systemd directories.
+The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-owned executable copy of `egpu-tb5-mode` into the `/opt/th5p4` system location, substitutes that installed path into the units, and installs the rule and units into the system udev/systemd directories.
 
 ```bash
 ./setup.sh --dry-run    # show rendered ExecStart paths and install targets

@@ -16,7 +16,7 @@ RULE_DST="/etc/udev/rules.d/99-egpu-tb5-slot3.rules"
 UNIT_DIR="/etc/systemd/system"
 PREPARE_DST="$UNIT_DIR/egpu-tb5-mode-prepare.service"
 RESTORE_DST="$UNIT_DIR/egpu-tb5-mode-restore.service"
-TB5_MODE_INSTALLED="/usr/local/bin/egpu-tb5-mode"
+TB5_MODE_INSTALLED="/opt/th5p4/egpu-tb5-mode"
 
 DRY_RUN=0
 case "${1:-}" in
