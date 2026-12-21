@@ -130,6 +130,34 @@ sudo ./setup.sh         # install rule + units, then reload systemd/udev
 
 After installation, plugging a PCIe device into the left-bottom TB5 Slot 3 triggers `egpu-tb5-mode-prepare.service`; removing it triggers `egpu-tb5-mode-restore.service`. The live repack path in `prepare` should be verified manually before relying on the udev automation.
 
+## FAQ
+
+### Does `egpu-cycle detach` re-enable the left-side USB ports and restore the 128M window partitioning?
+
+Yes — after the physical unplug/restore completes.
+
+`egpu-cycle detach` unloads NVIDIA, waits for the bottom-left eGPU BDF to disappear, and calls `egpu-tb5-mode restore`. The restore rescans `0000:04:00.0`, re-adding `05:01.0`, `05:02.0`, and `05:03.0`; `3a:00.0` rebinds to `xhci_hcd`, restoring USB data on both left-side TB5 ports, and the baseline memory layout returns inside the 128M root-port window:
+
+```text
+00:06.2  128M:
+  05:03.0  80000000-83efffff [63M]
+  05:02.0  83f00000-83ffffff [1M]  -> xhci 3a:00.0
+  05:01.0  84000000-87efffff [63M]
+```
+
+Important caveats:
+
+- The restore happens only after the eGPU is physically unplugged; `detach --no-wait` leaves the layout prepared until unplug and `attach`.
+- The udev `remove` rule may trigger `egpu-tb5-mode-restore.service` concurrently, so one copy may log a lock warning. Verify final state with:
+
+```bash
+sudo ./egpu-tb5-mode status
+lspci -nnk -s 3a:00.0
+nvidia-smi -L
+```
+
+Expected: `slot1 present 63M`, `usb bridge present 1M`, `slot3 present 63M`, `xhci_hcd`, and only internal RTX 5070.
+
 ## Safety notes
 
 - Never remove or rescan a PCI bridge while `nvidia` is bound to the eGPU.
