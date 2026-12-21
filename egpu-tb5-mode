@@ -256,6 +256,21 @@ do_prepare() {
     bdf=$(find_egpu)
     if slot3_window_ok && [[ ! -e "/sys/bus/pci/devices/$SLOT1" && ! -e "/sys/bus/pci/devices/$USB_BRIDGE" ]]; then
         say "already prepared layout (Slot1/USB absent, Slot3 $(window_slot3); eGPU driver $(driver_of "$bdf"))"
+        # Link drop/reconnect under an already-prepared layout leaves the GPU
+        # re-enumerated but unbound; bind it instead of returning early.
+        if [[ "$(driver_of "$bdf")" != "nvidia" ]]; then
+            probe_slot3_devices
+            bdf=$(find_egpu || true)
+            if [[ -n "$bdf" && "$(driver_of "$bdf")" != "nvidia" ]]; then
+                bind_if_possible "$bdf"
+            fi
+            if [[ -n "$bdf" && "$(driver_of "$bdf")" == "nvidia" ]]; then
+                say "eGPU $bdf bound to nvidia after reconnect"
+                refresh_cdi
+            else
+                warn "eGPU present in prepared layout but not bound to nvidia"
+            fi
+        fi
         return 0
     fi
     if [[ "$(driver_of "$bdf")" == "nvidia" ]] && slot3_window_ok; then
