@@ -160,6 +160,8 @@ Expected: `slot1 present 63M`, `usb bridge present 1M`, `slot3 present 63M`, `xh
 
 ## Safety notes
 
+- Thunderbolt runtime power management is forced off for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) by the udev rule and by `egpu-tb5-mode` (`power/control=on`). Without it the NHI can runtime-suspend, log `failed to reach state TB_PORT_UP` / `lost during suspend, disconnecting`, and drop the eGPU with `Xid 79 GPU has fallen off the bus`.
+
 - Never remove or rescan a PCI bridge while `nvidia` is bound to the eGPU.
 - Do not touch the right-side native TB4 root port `00:07.0` for TB5 port work.
 - `pci=nocrs` is unsafe on this machine; keep it out of kernel args.
