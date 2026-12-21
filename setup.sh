@@ -16,6 +16,7 @@ RULE_DST="/etc/udev/rules.d/99-egpu-tb5-slot3.rules"
 UNIT_DIR="/etc/systemd/system"
 PREPARE_DST="$UNIT_DIR/egpu-tb5-mode-prepare.service"
 RESTORE_DST="$UNIT_DIR/egpu-tb5-mode-restore.service"
+TB5_MODE_INSTALLED="/usr/local/bin/egpu-tb5-mode"
 
 DRY_RUN=0
 case "${1:-}" in
@@ -29,9 +30,10 @@ Installs:
   $RULE_DST
   $PREPARE_DST
   $RESTORE_DST
+  $TB5_MODE_INSTALLED
 
 The service ExecStart paths are substituted with:
-  $TB5_MODE
+  $TB5_MODE_INSTALLED
 EOF
         exit 0
         ;;
@@ -50,17 +52,17 @@ done
 render_unit() {
     local src=$1 content
     content=$(<"$src")
-    content=${content//@TB5_MODE@/$TB5_MODE}
+    content=${content//@TB5_MODE@/$TB5_MODE_INSTALLED}
     printf '%s\n' "$content"
 }
 
 install_file() {
-    local src=$1 dst=$2 content
+    local src=$1 dst=$2 mode=${3:-0644}
     if [[ $DRY_RUN -eq 1 ]]; then
-        echo "DRY RUN: install $src -> $dst"
+        echo "DRY RUN: install $src -> $dst (mode $mode)"
         return 0
     fi
-    install -D -m 0644 "$src" "$dst"
+    install -D -m "$mode" "$src" "$dst"
     echo "installed: $dst"
 }
 
@@ -81,10 +83,12 @@ install_unit() {
 
 if [[ $DRY_RUN -eq 1 ]]; then
     echo "repo: $REPO_DIR"
-    echo "script: $TB5_MODE"
+    echo "script source: $TB5_MODE"
+    echo "script install target: $TB5_MODE_INSTALLED"
 fi
 
 install_file "$RULE_SRC" "$RULE_DST"
+install_file "$TB5_MODE" "$TB5_MODE_INSTALLED" 0755
 install_unit "$PREPARE_SRC" "$PREPARE_DST"
 install_unit "$RESTORE_SRC" "$RESTORE_DST"
 
