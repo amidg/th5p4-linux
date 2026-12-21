@@ -1,0 +1,3 @@
+# Keep the Intel iGPU as Mutter's primary GPU when the eGPU/NVIDIA GPUs are present.
+# Applies to the DRM card minor for Intel Arrow Lake-P [Arc Pro 130T/140T] 8086:7d51.
+SUBSYSTEM=="drm", ENV{DEVTYPE}=="drm_minor", ENV{DEVNAME}=="/dev/dri/card[0-9]", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x8086", ATTRS{device}=="0x7d51", TAG+="mutter-device-preferred-primary"
