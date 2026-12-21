@@ -26,7 +26,8 @@ TB5_PARENT="0000:04:00.0"
 SLOT1="0000:05:01.0"
 USB_BRIDGE="0000:05:02.0"
 SLOT3="0000:05:03.0"
-XHCI="0000:13:00.0"       # under 05:02.0 with hpbussize=0x0c
+XHCI_VENDOR="0x8086"
+XHCI_DEVICE="0x5782"       # JHL9580 TB5 USB controller under 05:02.0
 EGPU_VENDOR="0x10de"
 EGPU_DEVICE="0x2c05"
 LOCK_FILE="/run/egpu-tb5-mode.lock"
@@ -64,6 +65,33 @@ egpu_under_slot3() {
     bdf=$(find_egpu) || return 1
     real=$(readlink -f "/sys/bus/pci/devices/$bdf" 2>/dev/null) || return 1
     [[ "$real" == *"/$SLOT3/"* || "$real" == *"/$SLOT3" ]]
+}
+
+find_xhci() {
+    local d v dev real
+    for d in /sys/bus/pci/devices/*; do
+        [[ -r "$d/vendor" && -r "$d/device" ]] || continue
+        v=$(cat "$d/vendor" 2>/dev/null) || continue
+        dev=$(cat "$d/device" 2>/dev/null) || continue
+        [[ "$v" == "$XHCI_VENDOR" && "$dev" == "$XHCI_DEVICE" ]] || continue
+        real=$(readlink -f "$d" 2>/dev/null) || continue
+        [[ "$real" == *"/$USB_BRIDGE/"* ]] || continue
+        basename "$d"
+        return 0
+    done
+    return 1
+}
+
+wait_xhci_bound() {
+    local i bdf
+    for ((i = 1; i <= 50; i++)); do
+        bdf=$(find_xhci || true)
+        if [[ -n "$bdf" && "$(driver_of "$bdf")" == "xhci_hcd" ]]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
 }
 
 slot3_has_pci_child() {
@@ -193,7 +221,7 @@ wait_pciehp_slot3() {
 }
 
 do_status() {
-    local bdf="" autop
+    local bdf="" autop xhci_bdf=""
     printf 'tb5 controller: '
     if tb5_present; then printf 'present\n'; else printf 'absent\n'; fi
     printf 'slot1 (%s): ' "$SLOT1"
@@ -223,9 +251,10 @@ do_status() {
         printf 'egpu under slot3: '
         if egpu_under_slot3; then printf 'yes\n'; else printf 'no\n'; fi
     fi
-    printf 'xhci (%s): ' "$XHCI"
-    if [[ -e "/sys/bus/pci/devices/$XHCI" ]]; then
-        printf '%s\n' "$(driver_of "$XHCI")"
+    xhci_bdf=$(find_xhci || true)
+    printf 'xhci (%s): ' "${xhci_bdf:-under 05:02.0}"
+    if [[ -n "$xhci_bdf" ]]; then
+        printf '%s\n' "$(driver_of "$xhci_bdf")"
     else
         printf 'absent\n'
     fi
@@ -342,8 +371,9 @@ do_restore() {
         die "eGPU is still present; refusing to rescan TB5 ports"
     fi
     if [[ -e "/sys/bus/pci/devices/$SLOT1" && -e "/sys/bus/pci/devices/$USB_BRIDGE" && -e "/sys/bus/pci/devices/$SLOT3" ]]; then
-        if [[ "$(driver_of "$XHCI")" == "xhci_hcd" ]]; then
-            say "already restored: Slot1/USB/Slot3 present and xHCI bound"
+        xhci_bdf=$(find_xhci || true)
+        if [[ -n "$xhci_bdf" && "$(driver_of "$xhci_bdf")" == "xhci_hcd" ]]; then
+            say "already restored: Slot1/USB/Slot3 present and xHCI $xhci_bdf bound"
             return 0
         fi
     fi
@@ -356,16 +386,18 @@ do_restore() {
     if [[ ! -e "/sys/bus/pci/devices/$SLOT1" || ! -e "/sys/bus/pci/devices/$USB_BRIDGE" || ! -e "/sys/bus/pci/devices/$SLOT3" ]]; then
         die "rescan did not restore all TB5 bridges (slot1=$([[ -e /sys/bus/pci/devices/$SLOT1 ]] && echo yes || echo no) usb=$([[ -e /sys/bus/pci/devices/$USB_BRIDGE ]] && echo yes || echo no) slot3=$([[ -e /sys/bus/pci/devices/$SLOT3 ]] && echo yes || echo no))"
     fi
-    if [[ -e "/sys/bus/pci/devices/$XHCI" && "$(driver_of "$XHCI")" != "xhci_hcd" ]]; then
+    xhci_bdf=$(find_xhci || true)
+    if [[ -n "$xhci_bdf" && "$(driver_of "$xhci_bdf")" != "xhci_hcd" ]]; then
         if [[ -d /sys/bus/pci/drivers/xhci_pci ]]; then
-            echo "$XHCI" > /sys/bus/pci/drivers_probe 2>/dev/null || true
-            sleep 1
+            echo "$xhci_bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
         fi
     fi
-    if [[ -e "/sys/bus/pci/devices/$XHCI" ]]; then
-        say "restored: Slot1 $(lspci -vv -s 05:01.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'); USB $(lspci -vv -s 05:02.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'); Slot3 $(window_slot3); xHCI $(driver_of "$XHCI")"
+    wait_xhci_bound || true
+    xhci_bdf=$(find_xhci || true)
+    if [[ -n "$xhci_bdf" ]]; then
+        say "restored: Slot1 $(lspci -vv -s 05:01.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'); USB $(lspci -vv -s 05:02.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'); Slot3 $(window_slot3); xHCI $xhci_bdf ($(driver_of "$xhci_bdf"))"
     else
-        warn "restored bridges, but xHCI $XHCI is absent"
+        warn "restored bridges, but xHCI (8086:5782 under 05:02.0) is absent"
     fi
     refresh_cdi
 }
