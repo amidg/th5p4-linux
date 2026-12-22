@@ -4,7 +4,7 @@
 # the installed script path under /opt/th5p4.
 #
 # Usage: sudo ./setup.sh [--dry-run]
-#        sudo ./setup.sh --uninstall [--all] [--dry-run]
+#        sudo ./setup.sh --uninstall [--dry-run]
 
 set -Eeuo pipefail
 
@@ -25,12 +25,11 @@ TB5_MODE_INSTALLED="/opt/th5p4/egpu-tb5-mode"
 
 MODE=install
 DRY_RUN=0
-REMOVE_PRIMARY=0
 
 usage() {
     cat <<EOF
 Usage: sudo $0 [--dry-run]
-       sudo $0 --uninstall [--all] [--dry-run]
+       sudo $0 --uninstall [--dry-run]
 
 Install (default) installs:
   $RULE_DST
@@ -46,8 +45,8 @@ The service ExecStart paths are substituted with:
 Uninstall (--uninstall):
   stops/removes the TB5 oneshot units, TB5 udev rules and installed script;
   reloads systemd/udev and restores runtime PM (power/control=auto) for the
-  TB5 host devices.  The non-TB5 Mutter preferred-primary rule is preserved
-  unless --all is also given.
+  TB5 host devices.  The Mutter preferred-primary rule is unrelated to TB5
+  and is always preserved.
 EOF
 }
 
@@ -55,17 +54,11 @@ while (($#)); do
     case "$1" in
         --dry-run) DRY_RUN=1 ;;
         --uninstall) MODE=uninstall ;;
-        --all) REMOVE_PRIMARY=1 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
-
-if [[ $REMOVE_PRIMARY -eq 1 && "$MODE" != uninstall ]]; then
-    echo "--all is only valid with --uninstall" >&2
-    exit 2
-fi
 
 if [[ ${EUID} -ne 0 && $DRY_RUN -eq 0 ]]; then
     echo "run as root: sudo $0" >&2
@@ -127,7 +120,7 @@ do_uninstall() {
 
     if [[ $DRY_RUN -eq 1 ]]; then
         echo "repo: $REPO_DIR"
-        echo "DRY RUN: mode=uninstall remove_primary=$REMOVE_PRIMARY"
+        echo "DRY RUN: mode=uninstall"
     fi
 
     for svc in egpu-tb5-mode-prepare.service egpu-tb5-mode-restore.service; do
@@ -141,11 +134,7 @@ do_uninstall() {
 
     remove_path "$RULE_DST"
     remove_path "$PM_RULE_DST"
-    if [[ $REMOVE_PRIMARY -eq 1 ]]; then
-        remove_path "$PRIMARY_RULE_DST"
-    else
-        echo "preserved: $PRIMARY_RULE_DST (not TB5-specific; use --all to remove)"
-    fi
+    echo "preserved: $PRIMARY_RULE_DST (unrelated to TB5; never removed by this script)"
     remove_path "$PREPARE_DST"
     remove_path "$RESTORE_DST"
     remove_path "$TB5_MODE_INSTALLED"
