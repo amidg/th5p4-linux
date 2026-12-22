@@ -183,6 +183,14 @@ nvidia-smi -L
 
 Expected: `slot1 present 63M`, `usb bridge present 1M`, `slot3 present 63M`, `xhci_hcd`, and only internal RTX 5070.
 
+### After sleep/s2idle with the dock attached, bottom-left only charges — no USB or TB5 data. What happened?
+
+Observed 2026-12-22: the laptop entered `s2idle` while the TH5P4 dock was attached, never resumed, and drained its battery to ~2% because the dock went to standby and stopped supplying PD. After the next boot, bottom-left (`typec port1`) still negotiated charging, but a USB flash drive and the dock produced no `typec` partner, no USB events, and no TB5 enumeration. Top-left TB5 and TB4 worked, all `05:0x` bridges and xHCI were present and bound, and the Thunderbolt host router reset succeeded. This was not hardware damage and not the PCIe BAR/window layout: it was a stuck **EC / USB-C PD/mux/data-path state** after the failed sleep/battery drain. Normal reboots and removing `thunderbolt.host_reset=0` did not clear it.
+
+Recovery on a ThinkPad T1g/P1 Gen 8: shut down, unplug the AC adapter, dock, and all USB-C devices, press the emergency reset pinhole (cuts the EC and internal battery/CMOS supply), wait for discharge, reconnect only the stock charger, and boot. USB and TB5 should enumerate again; check with `lsusb`, `./egpu-tb5-mode status`, and `nvidia-smi -L`.
+
+The `99-egpu-tb5-runtime-pm.rules` rule (`power/control=on`) can prevent the separate Thunderbolt runtime-suspend/Xid 79 failure, but it does **not** control system-wide `s2idle` or the EC PD/mux state and would not have prevented this incident. Avoid leaving the laptop asleep on battery with the dock attached; if this symptom recurs, try the EC emergency reset before concluding the port is faulty. Once recovered, reinstalling the udev/systemd automation with `sudo ./setup.sh` and rebooting auto-prepares the bottom-left eGPU again.
+
 ## Safety notes
 
 - Thunderbolt runtime power management is forced off for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) by `99-egpu-tb5-runtime-pm.rules` and by `setup.sh` (`power/control=on`). Without it the NHI can runtime-suspend, log `failed to reach state TB_PORT_UP` / `lost during suspend, disconnecting`, and drop the eGPU with `Xid 79 GPU has fallen off the bus`. Verify after reboot with `cat /sys/bus/pci/devices/0000:00:06.2/power/control`; if it is `auto`, the rule did not apply or was overwritten by driver bind — use `sudo udevadm test /sys/bus/pci/devices/0000:00:06.2` and a late systemd oneshot if needed.
