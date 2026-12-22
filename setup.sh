@@ -128,4 +128,4 @@ for d in 0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0; do
     fi
 done
 
-echo "done. Existing Slot3 devices are not retriggered; plug TH5P4 into bottom-left to exercise the rule."
+echo "done. Existing TB5 devices are not retriggered; plug TH5P4 into either left TB5 slot to exercise the rule."

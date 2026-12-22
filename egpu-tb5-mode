@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # egpu-tb5-mode -- manage the T1g Gen 8 TB5 JHL9580 memory-window layout for
-# bottom-left eGPU use (Path 1c) and restore the full TB5 topology afterwards.
+# either left TB5 eGPU slot (top-left Slot 1 or bottom-left Slot 3), and
+# restore the full TB5 topology afterwards.
 #
 # The TB5 host controller exposes:
 #   04:00.0  Intel JHL9580 host bridge
-#   05:01.0  TB5 Slot 1 (left-top)   63M baseline non-pref
-#   05:02.0  shared USB xHCI bridge 1M non-pref
-#   05:03.0  TB5 Slot 3 (left-bottom) 63M baseline non-pref
+#   05:01.0  TB5 Slot 1 (left-top)     63M baseline non-pref
+#   05:02.0  shared USB xHCI bridge    1M non-pref
+#   05:03.0  TB5 Slot 3 (left-bottom)  63M baseline non-pref
 #
-# For a bottom-left eGPU the target needs 67M contiguous (65M GPU + 2M
-# hpmmiosize).  That only works with 05:01.0 and 05:02.0 removed.  This script
-# is called by egpu-cycle attach/detach (and can be used by udev/systemd):
-#   prepare  -- free 05:01/05:02 and repack bottom-left for a PCIe eGPU
+# A 64M-BAR0 eGPU needs 67M contiguous (64M GPU BAR0 + ~3M overhead).  The
+# baseline per-slot window is only 63M.  This script repacks whichever slot has
+# the eGPU by removing the other slot and the USB bridge, rescanning 04:00.0
+# and keeping only the target slot.  It is called by egpu-cycle attach/detach
+# and by udev/systemd:
+#   prepare  -- repack the slot containing the eGPU (top-left Slot1 or
+#               bottom-left Slot3) for a PCIe eGPU
 #   restore  -- with eGPU absent, rescan 04:00.0 and restore baseline topology
 #   status   -- show current TB5 layout and eGPU state
 #
@@ -26,6 +30,8 @@ TB5_PARENT="0000:04:00.0"
 SLOT1="0000:05:01.0"
 USB_BRIDGE="0000:05:02.0"
 SLOT3="0000:05:03.0"
+SLOT1_SLOTNUM=1
+SLOT3_SLOTNUM=3
 XHCI_VENDOR="0x8086"
 XHCI_DEVICE="0x5782"       # JHL9580 TB5 USB controller under 05:02.0
 EGPU_VENDOR="0x10de"
@@ -43,7 +49,7 @@ require_root() {
 }
 
 tb5_present() {
-    [[ -e "/sys/bus/pci/devices/$TB5_PARENT" && -e "/sys/bus/pci/devices/$SLOT3" ]]
+    [[ -e "/sys/bus/pci/devices/$TB5_PARENT" ]]
 }
 
 find_egpu() {
@@ -60,12 +66,15 @@ find_egpu() {
     return 1
 }
 
-egpu_under_slot3() {
-    local bdf real
+egpu_under_bridge() {
+    local bridge=$1 bdf real
     bdf=$(find_egpu) || return 1
     real=$(readlink -f "/sys/bus/pci/devices/$bdf" 2>/dev/null) || return 1
-    [[ "$real" == *"/$SLOT3/"* || "$real" == *"/$SLOT3" ]]
+    [[ "$real" == *"/$bridge/"* || "$real" == *"/$bridge" ]]
 }
+
+egpu_under_slot1() { egpu_under_bridge "$SLOT1"; }
+egpu_under_slot3() { egpu_under_bridge "$SLOT3"; }
 
 find_xhci() {
     local d v dev real
@@ -94,12 +103,12 @@ wait_xhci_bound() {
     return 1
 }
 
-slot3_has_pci_child() {
-    local d real
+bridge_has_pci_child() {
+    local bridge=$1 d real
     for d in /sys/bus/pci/devices/*; do
         [[ -e "$d" ]] || continue
         real=$(readlink -f "$d" 2>/dev/null) || continue
-        if [[ "$real" == *"/$SLOT3/"* ]]; then
+        if [[ "$real" == *"/$bridge/"* ]]; then
             return 0
         fi
     done
@@ -115,16 +124,23 @@ driver_of() {
     fi
 }
 
-window_slot3() {
-    lspci -vv -s 05:03.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'
+window_of() {
+    local bridge=$1
+    lspci -vv -s "${bridge#0000:}" 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'
 }
 
-slot3_window_ok() {
-    local w
-    w=$(window_slot3 || true)
-    # accept 67M (0x04300000) or 69M (0x04500000) starting at 80000000
-    [[ "$w" == *"80000000-842fffff"* || "$w" == *"80000000-844fffff"* ]]
+window_slot1() { window_of "$SLOT1"; }
+window_slot3() { window_of "$SLOT3"; }
+
+window_ok() {
+    local w=$1
+    # accept 67M (0x04300000) or 69M (0x04500000), either explicit range or size
+    [[ "$w" == *"80000000-842fffff"* || "$w" == *"80000000-844fffff"* || \
+       "$w" == *"size=67M"* || "$w" == *"size=69M"* ]]
 }
+
+slot1_window_ok() { local w; w=$(window_slot1 || true); window_ok "$w"; }
+slot3_window_ok() { local w; w=$(window_slot3 || true); window_ok "$w"; }
 
 remove_bdf() {
     local bdf=$1 i
@@ -189,36 +205,43 @@ bind_if_possible() {
     fi
 }
 
-probe_slot3_devices() {
-    local bdf
+probe_slot_devices() {
+    local bridge=$1 bdf
     [[ -e /sys/bus/pci/drivers_probe ]] || return 0
 
-    # Bind only the Slot3 bridge itself (to register pciehp) and the eGPU.
-    # Probe_slot3_devices no longer walks the dock bridges 14/15.x; that
-    # coincided with dock USB hub resets + GPU Xid 79 during live repack.
-
-    if [[ -e "/sys/bus/pci/devices/$SLOT3" && ! -e "/sys/bus/pci/devices/$SLOT3/driver" ]]; then
-        say "requesting driver probe for $SLOT3"
-        echo "$SLOT3" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+    # Bind only the target slot bridge itself (to register pciehp) and the
+    # eGPU.  Do not walk the dock bridges; that coincided with dock USB hub
+    # resets + GPU Xid 79 during live repack.
+    if [[ -e "/sys/bus/pci/devices/$bridge" && ! -e "/sys/bus/pci/devices/$bridge/driver" ]]; then
+        say "requesting driver probe for $bridge"
+        echo "$bridge" > /sys/bus/pci/drivers_probe 2>/dev/null || true
         sleep 0.2
     fi
-    bdf=$(find_egpu || true)
-    if [[ -n "$bdf" && -e "/sys/bus/pci/devices/$bdf" && ! -e "/sys/bus/pci/devices/$bdf/driver" ]]; then
-        say "requesting driver probe for $bdf"
-        echo "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
-        sleep 0.2
+    if egpu_under_bridge "$bridge"; then
+        bdf=$(find_egpu || true)
+        if [[ -n "$bdf" && -e "/sys/bus/pci/devices/$bdf" && ! -e "/sys/bus/pci/devices/$bdf/driver" ]]; then
+            say "requesting driver probe for $bdf"
+            echo "$bdf" > /sys/bus/pci/drivers_probe 2>/dev/null || true
+            sleep 0.2
+        fi
     fi
     sleep 1
 }
 
-wait_pciehp_slot3() {
-    local i
+probe_slot1_devices() { probe_slot_devices "$SLOT1"; }
+probe_slot3_devices() { probe_slot_devices "$SLOT3"; }
+
+wait_pciehp_slot() {
+    local slot=$1 i
     for ((i = 1; i <= 50; i++)); do
-        [[ -d /sys/bus/pci/slots/3 ]] && return 0
+        [[ -d "/sys/bus/pci/slots/$slot" ]] && return 0
         sleep 0.1
     done
     return 1
 }
+
+wait_pciehp_slot1() { wait_pciehp_slot "$SLOT1_SLOTNUM"; }
+wait_pciehp_slot3() { wait_pciehp_slot "$SLOT3_SLOTNUM"; }
 
 do_status() {
     local bdf="" autop xhci_bdf=""
@@ -226,7 +249,7 @@ do_status() {
     if tb5_present; then printf 'present\n'; else printf 'absent\n'; fi
     printf 'slot1 (%s): ' "$SLOT1"
     if [[ -e "/sys/bus/pci/devices/$SLOT1" ]]; then
-        printf 'present; %s\n' "$(lspci -vv -s 05:01.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}')"
+        printf 'present; %s\n' "$(window_slot1)"
     else
         printf 'absent\n'
     fi
@@ -242,14 +265,16 @@ do_status() {
     else
         printf 'absent\n'
     fi
+    printf 'slot1 PCIe child: '
+    if bridge_has_pci_child "$SLOT1"; then printf 'yes\n'; else printf 'no\n'; fi
     printf 'slot3 PCIe child: '
-    if slot3_has_pci_child; then printf 'yes\n'; else printf 'no\n'; fi
+    if bridge_has_pci_child "$SLOT3"; then printf 'yes\n'; else printf 'no\n'; fi
     bdf=$(find_egpu || true)
     printf 'egpu: %s\n' "${bdf:-not present}"
     if [[ -n "$bdf" ]]; then
         printf 'egpu driver: %s\n' "$(driver_of "$bdf")"
-        printf 'egpu under slot3: '
-        if egpu_under_slot3; then printf 'yes\n'; else printf 'no\n'; fi
+        printf 'egpu under slot1: '; if egpu_under_slot1; then printf 'yes\n'; else printf 'no\n'; fi
+        printf 'egpu under slot3: '; if egpu_under_slot3; then printf 'yes\n'; else printf 'no\n'; fi
     fi
     xhci_bdf=$(find_xhci || true)
     printf 'xhci (%s): ' "${xhci_bdf:-under 05:02.0}"
@@ -263,7 +288,8 @@ do_status() {
 }
 
 do_prepare() {
-    local bdf saved_autoprobe
+    local bdf saved_autoprobe target_bridge other_bridge target_name target_slotnum
+    local target_window_ok=0 target_window=""
     require_root prepare
     if ! tb5_present; then
         say "no TB5 JHL9580 controller topology; nothing to do"
@@ -273,22 +299,41 @@ do_prepare() {
     exec 9>"$LOCK_FILE"
     flock -n 9 || die "another egpu-tb5-mode instance is running"
 
-    if ! egpu_under_slot3; then
-        if find_egpu >/dev/null 2>&1; then
-            say "eGPU is not under bottom-left Slot3; leaving topology untouched"
-        else
-            say "no eGPU under bottom-left Slot3; leaving topology untouched"
-        fi
+    bdf=$(find_egpu || true)
+    if [[ -z "$bdf" ]]; then
+        say "no eGPU under TB5 slots; leaving topology untouched"
+        return 0
+    fi
+    if egpu_under_slot1; then
+        target_bridge="$SLOT1"
+        other_bridge="$SLOT3"
+        target_name="top-left Slot1"
+        target_slotnum="$SLOT1_SLOTNUM"
+    elif egpu_under_slot3; then
+        target_bridge="$SLOT3"
+        other_bridge="$SLOT1"
+        target_name="bottom-left Slot3"
+        target_slotnum="$SLOT3_SLOTNUM"
+    else
+        say "eGPU $bdf is not under top-left Slot1 or bottom-left Slot3; leaving topology untouched"
         return 0
     fi
 
-    bdf=$(find_egpu)
-    if slot3_window_ok && [[ ! -e "/sys/bus/pci/devices/$SLOT1" && ! -e "/sys/bus/pci/devices/$USB_BRIDGE" ]]; then
-        say "already prepared layout (Slot1/USB absent, Slot3 $(window_slot3); eGPU driver $(driver_of "$bdf"))"
+    if [[ "$target_bridge" == "$SLOT1" ]]; then
+        if slot1_window_ok; then target_window_ok=1; fi
+        target_window=$(window_slot1 || true)
+    else
+        if slot3_window_ok; then target_window_ok=1; fi
+        target_window=$(window_slot3 || true)
+    fi
+
+    if ((target_window_ok)) && \
+       [[ ! -e "/sys/bus/pci/devices/$other_bridge" && ! -e "/sys/bus/pci/devices/$USB_BRIDGE" ]]; then
+        say "already prepared $target_name layout ($other_bridge/USB absent, $target_bridge $target_window; eGPU driver $(driver_of "$bdf"))"
         # Link drop/reconnect under an already-prepared layout leaves the GPU
         # re-enumerated but unbound; bind it instead of returning early.
         if [[ "$(driver_of "$bdf")" != "nvidia" ]]; then
-            probe_slot3_devices
+            probe_slot_devices "$target_bridge"
             bdf=$(find_egpu || true)
             if [[ -n "$bdf" && "$(driver_of "$bdf")" != "nvidia" ]]; then
                 bind_if_possible "$bdf"
@@ -302,39 +347,42 @@ do_prepare() {
         fi
         return 0
     fi
-    if [[ "$(driver_of "$bdf")" == "nvidia" ]] && slot3_window_ok; then
-        say "already prepared: eGPU $bdf bound to nvidia and Slot3 window is 67/69M"
+    if [[ "$(driver_of "$bdf")" == "nvidia" ]] && ((target_window_ok)); then
+        say "already prepared: eGPU $bdf bound to nvidia and $target_name window is 67/69M"
         return 0
     fi
     if [[ "$(driver_of "$bdf")" == "nvidia" ]]; then
-        die "eGPU $bdf is bound to nvidia but Slot3 window is not expanded; refuse to repack while bound"
+        die "eGPU $bdf is bound to nvidia but $target_name window is not expanded; refuse to repack while bound"
+    fi
+    if bridge_has_pci_child "$other_bridge"; then
+        die "other TB5 slot $other_bridge has a PCIe child; refusing to repack $target_name while it is occupied"
     fi
 
     saved_autoprobe=$(cat "$AUTOPROBE_FILE" 2>/dev/null || echo 1)
     restore_autoprobe 0
     trap 'restore_autoprobe "$saved_autoprobe"' EXIT
 
-    # Free the two siblings that fragment the 127M window, then force a clean
-    # re-enumeration of the TB5 downstream tree.  Rescanning 04:00.0 re-adds
-    # all three bridge functions; remove Slot1 and USB again afterwards so the
-    # final layout is Path 1c (Slot3 only, 67M target).
-    remove_bdf "$SLOT1"
+    # Remove the other slot and the shared USB bridge (the two siblings that
+    # fragment the 128M root window), then force a clean re-enumeration of the
+    # TB5 downstream tree.  Rescanning 04:00.0 re-adds all bridge functions;
+    # remove the other slot and USB again afterwards, leaving only the target
+    # slot with a 67/69M window.
+    remove_bdf "$other_bridge"
     remove_bdf "$USB_BRIDGE"
-    remove_bdf "$SLOT3" || die "could not remove Slot3 subtree with eGPU"
+    remove_bdf "$target_bridge" || die "could not remove $target_name subtree with eGPU"
     rescan_tb5_parent
 
-    remove_bdf "$SLOT1"
+    remove_bdf "$other_bridge"
     remove_bdf "$USB_BRIDGE"
 
     # Re-enable autoprobe BEFORE probing.  With drivers_autoprobe=0 the rescan
-    # adds 05:03.0 and the dock bridges unbound; if pcieport is never bound to
-    # 05:03.0, pciehp never registers /sys/bus/pci/slots/3, and physical unplug
-    # produces no Link Down event.  Probe the Slot3 bridge/ancestors/GPU while
-    # preserving the prepared window layout.
+    # adds the slot bridge and dock bridges unbound; if pcieport is never bound
+    # to the target slot, pciehp never registers and physical unplug produces
+    # no Link Down event.  Probe only the target slot bridge and the eGPU.
     restore_autoprobe "$saved_autoprobe"
-    probe_slot3_devices
-    if ! wait_pciehp_slot3; then
-        die "pciehp Slot3 did not register after repack (pcieport not bound to 05:03.0?)"
+    probe_slot_devices "$target_bridge"
+    if ! wait_pciehp_slot "$target_slotnum"; then
+        die "pciehp slot $target_slotnum did not register after $target_name repack (pcieport not bound to $target_bridge?)"
     fi
 
     bdf=$(find_egpu || true)
@@ -344,20 +392,24 @@ do_prepare() {
     if [[ "$(driver_of "$bdf")" != "nvidia" ]]; then
         bind_if_possible "$bdf"
     fi
-    if ! slot3_window_ok; then
-        die "Slot3 window is not 67/69M after repack: $(window_slot3)"
+    if [[ "$target_bridge" == "$SLOT1" ]]; then
+        target_window=$(window_slot1 || true)
+        slot1_window_ok || die "Slot1 window is not 67/69M after repack: $target_window"
+    else
+        target_window=$(window_slot3 || true)
+        slot3_window_ok || die "Slot3 window is not 67/69M after repack: $target_window"
     fi
     if [[ "$(driver_of "$bdf")" != "nvidia" ]]; then
-        warn "Slot3 window is correct but eGPU $bdf is not bound to nvidia yet (driver probe deferred)"
+        warn "$target_name window is correct but eGPU $bdf is not bound to nvidia yet (driver probe deferred)"
     else
-        say "prepared: eGPU $bdf bound to nvidia; Slot3 window $(window_slot3); pciehp Slot3 registered"
+        say "prepared: eGPU $bdf bound to nvidia; $target_name window $target_window; pciehp slot $target_slotnum registered"
     fi
     trap - EXIT
     refresh_cdi
 }
 
 do_restore() {
-    local bdf
+    local bdf w1 w3
     require_root restore
     if ! tb5_present; then
         say "no TB5 JHL9580 controller topology; nothing to do"
@@ -370,21 +422,30 @@ do_restore() {
     if find_egpu >/dev/null 2>&1; then
         die "eGPU is still present; refusing to rescan TB5 ports"
     fi
+    w1=$(window_slot1 || true)
+    w3=$(window_slot3 || true)
     if [[ -e "/sys/bus/pci/devices/$SLOT1" && -e "/sys/bus/pci/devices/$USB_BRIDGE" && -e "/sys/bus/pci/devices/$SLOT3" ]]; then
         xhci_bdf=$(find_xhci || true)
-        if [[ -n "$xhci_bdf" && "$(driver_of "$xhci_bdf")" == "xhci_hcd" ]]; then
-            say "already restored: Slot1/USB/Slot3 present and xHCI $xhci_bdf bound"
+        if [[ "$w1" == *"size=63M"* && "$w3" == *"size=63M"* ]] && \
+           [[ -n "$xhci_bdf" && "$(driver_of "$xhci_bdf")" == "xhci_hcd" ]]; then
+            say "already restored: Slot1 $w1, USB $(lspci -vv -s 05:02.0 2>/dev/null | awk -F': ' '/Memory behind bridge/ {print $2; exit}'), Slot3 $w3, xHCI $xhci_bdf bound"
             return 0
         fi
+        die "TB5 bridges are present but not at baseline (Slot1 '$w1', Slot3 '$w3', xHCI '${xhci_bdf:-absent}'); reboot with eGPU unplugged to restore the firmware baseline (live rescan cannot reliably renumber these overlapping buses)"
     fi
 
     restore_autoprobe 1
+    # Restore only missing bridges with a parent rescan. Never remove existing
+    # TB5 bridges here: removing/re-adding them live can overlap bus numbers
+    # (e.g. USB takes bus 07 while Slot1 keeps 07-12) and lose pciehp/xHCI.
     rescan_tb5_parent
-    probe_slot3_devices
+    probe_slot_devices "$SLOT1" || true
+    probe_slot_devices "$SLOT3" || true
+    wait_pciehp_slot1 || warn "pciehp Slot1 did not register after restore"
     wait_pciehp_slot3 || warn "pciehp Slot3 did not register after restore"
 
     if [[ ! -e "/sys/bus/pci/devices/$SLOT1" || ! -e "/sys/bus/pci/devices/$USB_BRIDGE" || ! -e "/sys/bus/pci/devices/$SLOT3" ]]; then
-        die "rescan did not restore all TB5 bridges (slot1=$([[ -e /sys/bus/pci/devices/$SLOT1 ]] && echo yes || echo no) usb=$([[ -e /sys/bus/pci/devices/$USB_BRIDGE ]] && echo yes || echo no) slot3=$([[ -e /sys/bus/pci/devices/$SLOT3 ]] && echo yes || echo no))"
+        die "rescan did not restore all TB5 bridges (slot1=$([[ -e /sys/bus/pci/devices/$SLOT1 ]] && echo yes || echo no) usb=$([[ -e /sys/bus/pci/devices/$USB_BRIDGE ]] && echo yes || echo no) slot3=$([[ -e /sys/bus/pci/devices/$SLOT3 ]] && echo yes || echo no)); reboot with eGPU unplugged"
     fi
     xhci_bdf=$(find_xhci || true)
     if [[ -n "$xhci_bdf" && "$(driver_of "$xhci_bdf")" != "xhci_hcd" ]]; then
@@ -411,9 +472,10 @@ case "$cmd" in
         cat <<EOF
 Usage: sudo $0 {status|prepare|restore}
 
-  status   show TB5 Slot1/USB/Slot3 bridge windows, Slot3 child presence, eGPU/xHCI
-  prepare  repack TB5 bottom-left Slot3 for an eGPU: remove Slot1 + USB bridge,
-           rescan TB5 parent, remove Slot1 + USB again, verify 67/69M Slot3 window
+  status   show TB5 Slot1/USB/Slot3 bridge windows, child presence, eGPU/xHCI
+  prepare  repack the TB5 slot containing the eGPU (top-left Slot1 or bottom-left
+           Slot3): remove the other slot + USB bridge, rescan TB5 parent, remove
+           the other slot + USB again, verify 67/69M target slot window
   restore  with eGPU absent, rescan TB5 parent to restore Slot1 + USB + Slot3
            baseline topology (63M / 1M / 63M) and xHCI
 EOF

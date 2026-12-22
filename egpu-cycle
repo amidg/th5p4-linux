@@ -39,7 +39,9 @@ require_root() {
 }
 
 tb5_mode_available() {
-    [[ -x "$TB5_MODE" && -e /sys/bus/pci/devices/0000:04:00.0 && -e /sys/bus/pci/devices/0000:05:03.0 ]]
+    # Keep usable after either slot prepare: a prepared top-left layout has
+    # 05:03.0 removed, and a prepared bottom-left layout has 05:01.0 removed.
+    [[ -x "$TB5_MODE" && -e /sys/bus/pci/devices/0000:04:00.0 ]]
 }
 
 run_tb5_mode() {
@@ -382,7 +384,7 @@ $holders"
     say "state file: $STATE_FILE"
     say "same-cable reattach: 'sudo $0 attach'"
     if [[ "$wait_unplug" == 1 ]]; then
-        say "waiting for eGPU $bdf to be physically unplugged; unplug TB4 now"
+        say "waiting for eGPU $bdf to be physically unplugged; unplug the Thunderbolt/eGPU cable now"
         say "Ctrl+C cancels the wait (modules stay unloaded; run 'sudo $0 attach' manually)"
         trap "say 'wait cancelled; still detached. Run: sudo $0 attach'; exit 130" INT TERM
         while [[ -d "/sys/bus/pci/devices/$bdf" ]]; do
@@ -463,7 +465,7 @@ do_attach() {
         target="$ibdf"
         run_tb5_mode restore
         say "eGPU absent after detach; restoring internal RTX 5070 only"
-        warn "if replugging TB4, wait for lspci to show the eGPU, then run attach again"
+        warn "if replugging the Thunderbolt/eGPU cable, wait for lspci to show the eGPU, then run attach again"
     fi
 
     say "loading nvidia_drm"

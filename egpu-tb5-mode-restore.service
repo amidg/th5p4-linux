@@ -1,5 +1,5 @@
 [Unit]
-Description=Restore TB5 ports after bottom-left Slot3 eGPU removal
+Description=Restore TB5 ports after TB5 eGPU removal
 After=systemd-udevd.service
 ConditionPathExists=/sys/bus/pci/devices/0000:04:00.0
 

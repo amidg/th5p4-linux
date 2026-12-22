@@ -16,7 +16,7 @@ Do not add `pci=nocrs`: it was tested and caused an early boot panic/hang with b
 
 ## `egpu-cycle`
 
-Safe software detach/attach helper for the eGPU (port-agnostic; works on the right-side TB4 port and, with the TB5 layout below, the left-bottom TB5 port).
+Safe software detach/attach helper for the eGPU (port-agnostic; works on the right-side TB4 port and, with the TB5 layout below, either left TB5 slot: top-left Slot 1 or bottom-left Slot 3).
 
 ```bash
 sudo ./egpu-cycle detach          # stop holders, unload NVIDIA, wait for unplug, auto-restore internal RTX 5070
@@ -54,15 +54,16 @@ Commands:
 
 ```bash
 sudo ./egpu-tb5-mode status    # show Slot1/USB/Slot3 windows, eGPU, xHCI, autoprobe
-sudo ./egpu-tb5-mode prepare   # repack bottom-left Slot3 for a bottom-left eGPU
+sudo ./egpu-tb5-mode prepare   # repack top-left Slot1 or bottom-left Slot3, whichever has the eGPU
 sudo ./egpu-tb5-mode restore   # restore all TB5 ports after eGPU removal
 ```
 
 `prepare`:
 
-- only acts when the eGPU (10de:2c05) is under bottom-left Slot 3 (`05:03.0`);
-- disables PCI driver autoprobe temporarily, removes `05:01.0` + `05:02.0`, repacks via `04:00.0` rescan, verifies the Slot3 67M/69M window and GPU binding, then restores autoprobe and refreshes CDI;
-- removes **both** `05:01.0` (left-top target) and `05:02.0` (shared USB bridge), because the 1M USB window at `83f00000` otherwise fragments the 127M window.
+- only acts when the eGPU (`10de:2c05`) is under top-left Slot 1 (`05:01.0`) or bottom-left Slot 3 (`05:03.0`);
+- detects the occupied slot, disables PCI driver autoprobe temporarily, removes the other TB5 slot + the shared USB bridge (`05:02.0`), repacks via `04:00.0` rescan, verifies the target slot's 67M/69M window and GPU binding, then restores autoprobe and refreshes CDI;
+- when the target is top-left Slot1, bottom-left Slot3 and the USB bridge are temporarily unavailable; when the target is bottom-left Slot3, top-left Slot1 and USB are temporarily unavailable;
+- The USB bridge (`05:02.0`) is always removed because its 1M window at `83f00000` fragments the 127M window; the other TB5 slot is removed too so the target slot can receive the full 67/69M window.
 
 `restore`:
 
@@ -99,16 +100,16 @@ Expected with `hpbussize=0x0c` and `hpmmiosize=2M`:
 - GPU BDF may change after bus renumbering (for example `16:00.0`; do not hardcode `3d:00.0`);
 - `nvidia-smi -L` lists both the internal RTX 5070 Laptop GPU and the RTX 5070 Ti.
 
-While the bottom-left eGPU is active, the left-top PCIe port (`05:01.0`) and the shared left-side USB xHCI (dynamic BDF; `13:00.0` baseline) are intentionally unavailable. The right-side native TB4 port (`00:07.0`) and internal USB remain unaffected. Use `sudo ./egpu-cycle detach` and unplug to restore the full topology: `egpu-cycle` calls `egpu-tb5-mode restore`, which brings `05:01.0`, `05:02.0`, and the xHCI controller back.
+While a TB5 eGPU is active, the **other** left TB5 slot (`05:01.0` if bottom-left is used, or `05:03.0` if top-left is used) and the shared left-side USB xHCI bridge (`05:02.0`; dynamic BDF, `13:00.0` baseline) are intentionally unavailable. The right-side native TB4 port (`00:07.0`) and internal USB remain unaffected. Use `sudo ./egpu-cycle detach` and unplug to restore the full topology: `egpu-cycle` calls `egpu-tb5-mode restore`, which brings `05:01.0`, `05:02.0`, `05:03.0`, and the xHCI controller back.
 
 ## Planned dynamic automation
 
-The next automation layer is a udev rule + systemd oneshot services monitoring PCI devices under `DEVPATH=="*/0000:05:03.0/*"`:
+The next automation layer is a udev rule + systemd oneshot services monitoring PCI devices under either TB5 slot (`DEVPATH=="*/0000:05:01.0/*"` or `"*/0000:05:03.0/*"`):
 
-- `add` under Slot3 → `egpu-tb5-mode prepare`
-- `remove` under Slot3 → `egpu-tb5-mode restore`
+- `add` under Slot1 or Slot3 → `egpu-tb5-mode prepare`
+- `remove` under Slot1 or Slot3 → `egpu-tb5-mode restore`
 
-These units are not installed yet. The live post-plug repack path in `prepare` still needs verification before enabling udev/systemd automation. USB-only devices do not trigger Slot3; they enumerate through the shared xHCI path.
+`setup.sh` installs the units and rules. The live post-plug repack path in `prepare` should be verified manually for each slot before relying on udev automation. USB-only devices do not trigger Slot1/Slot3; they enumerate through the shared xHCI path.
 
 ### Why does dmesg say `limited by 2.5 GT/s PCIe x4 link at 0000:05:03.0`?
 
@@ -133,7 +134,7 @@ egpu-tb5-mode-restore.service
 setup.sh
 ```
 
-`99-egpu-tb5-slot3.rules` handles Slot 3 PCIe add/remove events and dispatches the prepare/restore oneshot services. `99-egpu-tb5-runtime-pm.rules` separately pins `power/control=on` for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) on add/bind/change so runtime suspend cannot tear down the tunnel.
+`99-egpu-tb5-slot3.rules` handles PCIe add/remove events under either TB5 slot (`05:01.0` top-left or `05:03.0` bottom-left) and dispatches the prepare/restore oneshot services. `99-egpu-tb5-runtime-pm.rules` separately pins `power/control=on` for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) on add/bind/change so runtime suspend cannot tear down the tunnel.
 
 The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-owned executable copy of `egpu-tb5-mode` into the `/opt/th5p4` system location, substitutes that installed path into the units, and installs the rules and units into the system udev/systemd directories.
 
@@ -142,7 +143,7 @@ The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-
 sudo ./setup.sh         # install rule + units, then reload systemd/udev
 ```
 
-After installation, plugging a PCIe device into the left-bottom TB5 Slot 3 triggers `egpu-tb5-mode-prepare.service`; removing it triggers `egpu-tb5-mode-restore.service`. The live repack path in `prepare` should be verified manually before relying on the udev automation.
+After installation, plugging a PCIe eGPU into either left TB5 slot triggers `egpu-tb5-mode-prepare.service`; removing it triggers `egpu-tb5-mode-restore.service`. The live repack path in `prepare` should be verified manually for each slot before relying on udev automation.
 
 ## FAQ
 
@@ -150,7 +151,7 @@ After installation, plugging a PCIe device into the left-bottom TB5 Slot 3 trigg
 
 Yes — after the physical unplug/restore completes.
 
-`egpu-cycle detach` unloads NVIDIA, waits for the bottom-left eGPU BDF to disappear, and calls `egpu-tb5-mode restore`. The restore rescans `0000:04:00.0`, re-adding `05:01.0`, `05:02.0`, and `05:03.0`; the xHCI controller (`8086:5782` under `05:02.0`) rebinds to `xhci_hcd`, restoring USB data on both left-side TB5 ports, and the baseline memory layout returns inside the 128M root-port window:
+`egpu-cycle detach` unloads NVIDIA, waits for the eGPU BDF to disappear, and calls `egpu-tb5-mode restore` for whichever TB5 slot was prepared. The restore rescans `0000:04:00.0`, re-adding `05:01.0`, `05:02.0`, and `05:03.0`; the xHCI controller (`8086:5782` under `05:02.0`) rebinds to `xhci_hcd`, restoring USB data on both left-side TB5 ports, and the baseline memory layout returns inside the 128M root-port window:
 
 ```text
 00:06.2  128M:
@@ -178,7 +179,7 @@ Expected: `slot1 present 63M`, `usb bridge present 1M`, `slot3 present 63M`, `xh
 - Thunderbolt runtime power management is forced off for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) by `99-egpu-tb5-runtime-pm.rules` and by `setup.sh` (`power/control=on`). Without it the NHI can runtime-suspend, log `failed to reach state TB_PORT_UP` / `lost during suspend, disconnecting`, and drop the eGPU with `Xid 79 GPU has fallen off the bus`. Verify after reboot with `cat /sys/bus/pci/devices/0000:00:06.2/power/control`; if it is `auto`, the rule did not apply or was overwritten by driver bind — use `sudo udevadm test /sys/bus/pci/devices/0000:00:06.2` and a late systemd oneshot if needed.
 
 - Never remove or rescan a PCI bridge while `nvidia` is bound to the eGPU.
-- Do not touch the right-side native TB4 root port `00:07.0` for TB5 port work.
+- Do not touch the right-side native TB4 root port `00:07.0` for TB5 port work. Never run `prepare` with eGPUs in both left TB5 slots; only one slot can be repacked at a time.
 - `pci=nocrs` is unsafe on this machine; keep it out of kernel args.
 - `hpbussize=0x0c` gives clean 12-bus ranges; `0x33` caused a malformed `08:03.0 [bus 3b-39]` range and an extra 2M reservation.
 - Keep the known-good fallback: eGPU unplugged, full fresh boot, remove `05:01.0` + `05:02.0`, plug left-bottom.
