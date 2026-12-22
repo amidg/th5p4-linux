@@ -127,12 +127,15 @@ Version-tracked automation files:
 
 ```text
 99-egpu-tb5-slot3.rules
+99-egpu-tb5-runtime-pm.rules
 egpu-tb5-mode-prepare.service
 egpu-tb5-mode-restore.service
 setup.sh
 ```
 
-The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-owned executable copy of `egpu-tb5-mode` into the `/opt/th5p4` system location, substitutes that installed path into the units, and installs the rule and units into the system udev/systemd directories.
+`99-egpu-tb5-slot3.rules` handles Slot 3 PCIe add/remove events and dispatches the prepare/restore oneshot services. `99-egpu-tb5-runtime-pm.rules` separately pins `power/control=on` for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) on add/bind/change so runtime suspend cannot tear down the tunnel.
+
+The service files use `@TB5_MODE@` as a placeholder; `setup.sh` installs a root-owned executable copy of `egpu-tb5-mode` into the `/opt/th5p4` system location, substitutes that installed path into the units, and installs the rules and units into the system udev/systemd directories.
 
 ```bash
 ./setup.sh --dry-run    # show rendered ExecStart paths and install targets
@@ -172,7 +175,7 @@ Expected: `slot1 present 63M`, `usb bridge present 1M`, `slot3 present 63M`, `xh
 
 ## Safety notes
 
-- Thunderbolt runtime power management is forced off for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) by the udev rule and by `egpu-tb5-mode` (`power/control=on`). Without it the NHI can runtime-suspend, log `failed to reach state TB_PORT_UP` / `lost during suspend, disconnecting`, and drop the eGPU with `Xid 79 GPU has fallen off the bus`.
+- Thunderbolt runtime power management is forced off for the TB5 host path (`00:06.2`, `04:00.0`, `05:00.0`, `06:00.0`) by `99-egpu-tb5-runtime-pm.rules` and by `setup.sh` (`power/control=on`). Without it the NHI can runtime-suspend, log `failed to reach state TB_PORT_UP` / `lost during suspend, disconnecting`, and drop the eGPU with `Xid 79 GPU has fallen off the bus`. Verify after reboot with `cat /sys/bus/pci/devices/0000:00:06.2/power/control`; if it is `auto`, the rule did not apply or was overwritten by driver bind — use `sudo udevadm test /sys/bus/pci/devices/0000:00:06.2` and a late systemd oneshot if needed.
 
 - Never remove or rescan a PCI bridge while `nvidia` is bound to the eGPU.
 - Do not touch the right-side native TB4 root port `00:07.0` for TB5 port work.

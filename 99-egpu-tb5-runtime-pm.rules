@@ -1,0 +1,11 @@
+# Keep the TB5 host path and NHI out of runtime suspend.
+# Thunderbolt runtime resume can report "failed to reach state TB_PORT_UP /
+# lost during suspend" and tear down the PCIe tunnel, causing GPU Xid 79
+# ("fallen off the bus").
+#
+# Apply on add and again on driver bind/change because pcieport/PM core can
+# reset power/control to "auto" after the initial add event.
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:00:06.2", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:04:00.0", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:05:00.0", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:06:00.0", ATTR{power/control}="on"

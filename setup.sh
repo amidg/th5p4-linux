@@ -9,11 +9,13 @@ set -Eeuo pipefail
 
 REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 RULE_SRC="$REPO_DIR/99-egpu-tb5-slot3.rules"
+PM_RULE_SRC="$REPO_DIR/99-egpu-tb5-runtime-pm.rules"
 PRIMARY_RULE_SRC="$REPO_DIR/61-mutter-preferred-primary-gpu.rules"
 PREPARE_SRC="$REPO_DIR/egpu-tb5-mode-prepare.service"
 RESTORE_SRC="$REPO_DIR/egpu-tb5-mode-restore.service"
 TB5_MODE="$REPO_DIR/egpu-tb5-mode"
 RULE_DST="/etc/udev/rules.d/99-egpu-tb5-slot3.rules"
+PM_RULE_DST="/etc/udev/rules.d/99-egpu-tb5-runtime-pm.rules"
 PRIMARY_RULE_DST="/etc/udev/rules.d/61-mutter-preferred-primary-gpu.rules"
 UNIT_DIR="/etc/systemd/system"
 PREPARE_DST="$UNIT_DIR/egpu-tb5-mode-prepare.service"
@@ -30,6 +32,7 @@ Usage: sudo $0 [--dry-run]
 
 Installs:
   $RULE_DST
+  $PM_RULE_DST
   $PRIMARY_RULE_DST
   $PREPARE_DST
   $RESTORE_DST
@@ -48,7 +51,7 @@ if [[ ${EUID} -ne 0 && $DRY_RUN -eq 0 ]]; then
     exit 1
 fi
 
-for f in "$RULE_SRC" "$PRIMARY_RULE_SRC" "$PREPARE_SRC" "$RESTORE_SRC" "$TB5_MODE"; do
+for f in "$RULE_SRC" "$PM_RULE_SRC" "$PRIMARY_RULE_SRC" "$PREPARE_SRC" "$RESTORE_SRC" "$TB5_MODE"; do
     [[ -r "$f" ]] || { echo "missing required file: $f" >&2; exit 1; }
 done
 
@@ -91,6 +94,7 @@ if [[ $DRY_RUN -eq 1 ]]; then
 fi
 
 install_file "$RULE_SRC" "$RULE_DST"
+install_file "$PM_RULE_SRC" "$PM_RULE_DST"
 install_file "$PRIMARY_RULE_SRC" "$PRIMARY_RULE_DST"
 install_file "$TB5_MODE" "$TB5_MODE_INSTALLED" 0755
 install_unit "$PREPARE_SRC" "$PREPARE_DST"
