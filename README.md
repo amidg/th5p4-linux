@@ -145,6 +145,16 @@ sudo ./setup.sh         # install rule + units, then reload systemd/udev
 
 After installation, plugging a PCIe eGPU into either left TB5 slot triggers `egpu-tb5-mode-prepare.service`; removing it triggers `egpu-tb5-mode-restore.service`. The live repack path in `prepare` should be verified manually for each slot before relying on udev automation.
 
+### Uninstall udev/systemd automation
+
+```bash
+./setup.sh --uninstall --dry-run   # show what would be removed
+sudo ./setup.sh --uninstall        # stop/remove TB5 units, TB5 rules, /opt script
+sudo ./setup.sh --uninstall --all  # also remove 61-mutter-preferred-primary-gpu.rules
+```
+
+Uninstall stops/removes `egpu-tb5-mode-prepare.service` and `egpu-tb5-mode-restore.service`, removes `99-egpu-tb5-slot3.rules`, `99-egpu-tb5-runtime-pm.rules`, and `/opt/th5p4/egpu-tb5-mode`, reloads systemd/udev, and restores `power/control=auto` on the TB5 host devices. The non-TB5 `61-mutter-preferred-primary-gpu.rules` is preserved by default; pass `--all` to remove it too. Repository scripts and source files are not deleted.
+
 ## FAQ
 
 ### Does `egpu-cycle detach` re-enable the left-side USB ports and restore the 128M window partitioning?
