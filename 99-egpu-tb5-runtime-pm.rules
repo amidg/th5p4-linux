@@ -1,11 +1,14 @@
-# Keep the TB5 host path and NHI out of runtime suspend.
-# Thunderbolt runtime resume can report "failed to reach state TB_PORT_UP /
-# lost during suspend" and tear down the PCIe tunnel, causing GPU Xid 79
-# ("fallen off the bus").
+# Keep the TB5 host path and NHI out of runtime suspend ONLY while an eGPU
+# under a TB5 slot is attached. Thunderbolt runtime resume can report
+# "failed to reach state TB_PORT_UP / lost during suspend" and tear down the
+# PCIe tunnel, causing GPU Xid 79 ("fallen off the bus").
 #
+# /run/egpu-tb5-mode.pinned is created by `egpu-tb5-mode prepare` or
+# `egpu-tb5-mode pm-policy` while an eGPU is under top-left Slot 1 or
+# bottom-left Slot 3, and removed by `restore`/`pm-policy` when it is absent.
 # Apply on add and again on driver bind/change because pcieport/PM core can
 # reset power/control to "auto" after the initial add event.
-SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:00:06.2", ATTR{power/control}="on"
-SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:04:00.0", ATTR{power/control}="on"
-SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:05:00.0", ATTR{power/control}="on"
-SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:06:00.0", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:00:06.2", TEST=="/run/egpu-tb5-mode.pinned", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:04:00.0", TEST=="/run/egpu-tb5-mode.pinned", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:05:00.0", TEST=="/run/egpu-tb5-mode.pinned", ATTR{power/control}="on"
+SUBSYSTEM=="pci", ACTION=="add|bind|change", KERNEL=="0000:06:00.0", TEST=="/run/egpu-tb5-mode.pinned", ATTR{power/control}="on"

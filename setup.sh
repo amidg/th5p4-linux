@@ -44,9 +44,9 @@ The service ExecStart paths are substituted with:
 
 Uninstall (--uninstall):
   stops/removes the TB5 oneshot units, TB5 udev rules and installed script;
-  reloads systemd/udev and restores runtime PM (power/control=auto) for the
-  TB5 host devices.  The Mutter preferred-primary rule is unrelated to TB5
-  and is always preserved.
+  reloads systemd/udev, clears /run/egpu-tb5-mode.pinned, and restores runtime
+  PM (power/control=auto) for the TB5 host devices.  The Mutter
+  preferred-primary rule is unrelated to TB5 and is always preserved.
 EOF
 }
 
@@ -143,6 +143,7 @@ do_uninstall() {
         echo "DRY RUN: remove /opt/th5p4 if empty"
         echo "DRY RUN: would run: systemctl daemon-reload"
         echo "DRY RUN: would run: udevadm control --reload-rules"
+        echo "DRY RUN: would remove /run/egpu-tb5-mode.pinned if present"
         echo "DRY RUN: would restore runtime PM to auto for: 0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0"
         return 0
     fi
@@ -157,6 +158,8 @@ do_uninstall() {
         udevadm control --reload-rules
         echo "udev rules reloaded"
     fi
+
+    rm -f /run/egpu-tb5-mode.pinned 2>/dev/null || true
 
     for d in 0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0; do
         ctl="/sys/bus/pci/devices/$d/power/control"
@@ -196,6 +199,7 @@ install_unit "$RESTORE_SRC" "$RESTORE_DST"
 if [[ $DRY_RUN -eq 1 ]]; then
     echo "DRY RUN: would run: systemctl daemon-reload"
     echo "DRY RUN: would run: udevadm control --reload-rules"
+    echo "DRY RUN: would run: $TB5_MODE_INSTALLED pm-policy (pin only if eGPU is under a TB5 slot)"
     exit 0
 fi
 
@@ -208,17 +212,8 @@ if command -v udevadm >/dev/null 2>&1; then
     echo "udev rules reloaded"
 fi
 
-# The udev rule applies at device add/boot.  For devices already present now,
-# apply the same runtime-PM setting immediately (avoids requiring a second
-# reboot after installing/updating the rule).
-for d in 0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0; do
-    ctl="/sys/bus/pci/devices/$d/power/control"
-    if [[ -w "$ctl" ]]; then
-        if [[ "$(cat "$ctl" 2>/dev/null || true)" != "on" ]]; then
-            echo on > "$ctl" 2>/dev/null || true
-        fi
-        echo "runtime PM disabled: $d ($(cat "$ctl" 2>/dev/null || echo '?'))"
-    fi
-done
+# Apply the current eGPU-scoped policy: pin the TB5 host path only when an eGPU
+# is present under Slot1/Slot3; otherwise restore power/control=auto.
+"$TB5_MODE_INSTALLED" pm-policy
 
-echo "done. Existing TB5 devices are not retriggered; plug TH5P4 into either left TB5 slot to exercise the rule."
+echo "done. Policy applied; plug TH5P4 into either left TB5 slot to exercise the rule."

@@ -22,7 +22,7 @@
 # Safety: refuses to touch an eGPU bound to nvidia; uses a lock; never touches
 # 00:07.0 (native TB4 path) or 04:00.0 itself.
 #
-# Usage: sudo egpu-tb5-mode {status|prepare|restore}
+# Usage: sudo egpu-tb5-mode {status|prepare|restore|pm-policy}
 
 set -Eeuo pipefail
 
@@ -39,6 +39,7 @@ EGPU_DEVICE="0x2c05"
 LOCK_FILE="/run/egpu-tb5-mode.lock"
 AUTOPROBE_FILE="/sys/bus/pci/drivers_autoprobe"
 TB_PM_DEVICES=(0000:00:06.2 0000:04:00.0 0000:05:00.0 0000:06:00.0)
+TB_PM_STATE="/run/egpu-tb5-mode.pinned"
 
 say() { printf '[egpu-tb5-mode] %s\n' "$*"; }
 warn() { printf '[egpu-tb5-mode] WARNING: %s\n' "$*" >&2; }
@@ -75,6 +76,11 @@ egpu_under_bridge() {
 
 egpu_under_slot1() { egpu_under_bridge "$SLOT1"; }
 egpu_under_slot3() { egpu_under_bridge "$SLOT3"; }
+
+tb_egpu_present() {
+    find_egpu >/dev/null 2>&1 || return 1
+    egpu_under_slot1 || egpu_under_slot3
+}
 
 find_xhci() {
     local d v dev real
@@ -173,16 +179,52 @@ restore_autoprobe() {
     fi
 }
 
-disable_tb_runtime_pm() {
+pin_tb_runtime_pm() {
     local d ctl
+    if ! : > "$TB_PM_STATE"; then
+        warn "could not create $TB_PM_STATE"
+    fi
     for d in "${TB_PM_DEVICES[@]}"; do
         ctl="/sys/bus/pci/devices/$d/power/control"
         [[ -w "$ctl" ]] || continue
         if [[ "$(cat "$ctl" 2>/dev/null || true)" != "on" ]]; then
-            say "disabling runtime PM for $d"
+            say "pinning TB5 runtime PM for $d"
             echo on > "$ctl" 2>/dev/null || warn "could not set power/control=on for $d"
         fi
     done
+}
+
+unpin_tb_runtime_pm() {
+    local d ctl
+    rm -f "$TB_PM_STATE" || warn "could not remove $TB_PM_STATE"
+    for d in "${TB_PM_DEVICES[@]}"; do
+        ctl="/sys/bus/pci/devices/$d/power/control"
+        [[ -w "$ctl" ]] || continue
+        if [[ "$(cat "$ctl" 2>/dev/null || true)" != "auto" ]]; then
+            say "restoring TB5 runtime PM for $d"
+            echo auto > "$ctl" 2>/dev/null || warn "could not set power/control=auto for $d"
+        fi
+    done
+}
+
+apply_tb_pm_policy() {
+    if tb_egpu_present; then
+        pin_tb_runtime_pm
+    else
+        unpin_tb_runtime_pm
+    fi
+}
+
+do_pm_policy() {
+    require_root pm-policy
+    exec 9>"$LOCK_FILE"
+    flock -n 9 || die "another egpu-tb5-mode instance is running"
+    if ! tb5_present; then
+        say "no TB5 JHL9580 controller topology; clearing runtime-PM state only"
+        rm -f "$TB_PM_STATE" || true
+        return 0
+    fi
+    apply_tb_pm_policy
 }
 
 refresh_cdi() {
@@ -295,13 +337,13 @@ do_prepare() {
         say "no TB5 JHL9580 controller topology; nothing to do"
         return 0
     fi
-    disable_tb_runtime_pm
     exec 9>"$LOCK_FILE"
     flock -n 9 || die "another egpu-tb5-mode instance is running"
 
     bdf=$(find_egpu || true)
     if [[ -z "$bdf" ]]; then
         say "no eGPU under TB5 slots; leaving topology untouched"
+        unpin_tb_runtime_pm
         return 0
     fi
     if egpu_under_slot1; then
@@ -316,8 +358,10 @@ do_prepare() {
         target_slotnum="$SLOT3_SLOTNUM"
     else
         say "eGPU $bdf is not under top-left Slot1 or bottom-left Slot3; leaving topology untouched"
+        unpin_tb_runtime_pm
         return 0
     fi
+    pin_tb_runtime_pm
 
     if [[ "$target_bridge" == "$SLOT1" ]]; then
         if slot1_window_ok; then target_window_ok=1; fi
@@ -415,13 +459,13 @@ do_restore() {
         say "no TB5 JHL9580 controller topology; nothing to do"
         return 0
     fi
-    disable_tb_runtime_pm
     exec 9>"$LOCK_FILE"
     flock -n 9 || die "another egpu-tb5-mode instance is running"
 
     if find_egpu >/dev/null 2>&1; then
         die "eGPU is still present; refusing to rescan TB5 ports"
     fi
+    unpin_tb_runtime_pm
     w1=$(window_slot1 || true)
     w3=$(window_slot3 || true)
     if [[ -e "/sys/bus/pci/devices/$SLOT1" && -e "/sys/bus/pci/devices/$USB_BRIDGE" && -e "/sys/bus/pci/devices/$SLOT3" ]]; then
@@ -468,17 +512,20 @@ case "$cmd" in
     status) do_status ;;
     prepare) do_prepare ;;
     restore) do_restore ;;
+    pm-policy) do_pm_policy ;;
     -h|--help|help)
         cat <<EOF
-Usage: sudo $0 {status|prepare|restore}
+Usage: sudo $0 {status|prepare|restore|pm-policy}
 
-  status   show TB5 Slot1/USB/Slot3 bridge windows, child presence, eGPU/xHCI
-  prepare  repack the TB5 slot containing the eGPU (top-left Slot1 or bottom-left
-           Slot3): remove the other slot + USB bridge, rescan TB5 parent, remove
-           the other slot + USB again, verify 67/69M target slot window
-  restore  with eGPU absent, rescan TB5 parent to restore Slot1 + USB + Slot3
-           baseline topology (63M / 1M / 63M) and xHCI
+  status    show TB5 Slot1/USB/Slot3 bridge windows, child presence, eGPU/xHCI
+  prepare   repack the TB5 slot containing the eGPU (top-left Slot1 or bottom-left
+            Slot3): remove the other slot + USB bridge, rescan TB5 parent, remove
+            the other slot + USB again, verify 67/69M target slot window
+  restore   with eGPU absent, rescan TB5 parent to restore Slot1 + USB + Slot3
+            baseline topology (63M / 1M / 63M) and xHCI
+  pm-policy pin the TB5 host runtime PM only when an eGPU is under Slot1/Slot3;
+            otherwise restore power/control=auto and clear the state marker
 EOF
         ;;
-    *) die "unknown command '$cmd' (use status|prepare|restore)" ;;
+    *) die "unknown command '$cmd' (use status|prepare|restore|pm-policy)" ;;
 esac
